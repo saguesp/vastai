@@ -34,6 +34,7 @@ INSTALL_COMFYUI_MANAGER="${INSTALL_COMFYUI_MANAGER:-1}"
 INSTALL_KJ_NODES="${INSTALL_KJ_NODES:-1}"
 INSTALL_NKD_KLEIN_TOOLS="${INSTALL_NKD_KLEIN_TOOLS:-1}"
 INSTALL_NKD_PREVIEW_TOOLS="${INSTALL_NKD_PREVIEW_TOOLS:-1}"
+INSTALL_NKD_SIGMAS_CURVE="${INSTALL_NKD_SIGMAS_CURVE:-1}"
 INSTALL_OLLAMA_NODE="${INSTALL_OLLAMA_NODE:-1}"
 INSTALL_CUSTOM_SCRIPTS="${INSTALL_CUSTOM_SCRIPTS:-1}"
 
@@ -42,7 +43,6 @@ INSTALL_GGUF_NODE="${INSTALL_GGUF_NODE:-0}"
 INSTALL_EASY_USE="${INSTALL_EASY_USE:-0}"
 INSTALL_ONE_NODE_FLUX_KLEIN="${INSTALL_ONE_NODE_FLUX_KLEIN:-0}"
 DOWNLOAD_ONE_NODE_EXTRAS="${DOWNLOAD_ONE_NODE_EXTRAS:-0}"
-
 DOWNLOAD_FLUX2_KLEIN_9B_FP8="${DOWNLOAD_FLUX2_KLEIN_9B_FP8:-1}"
 INSTALL_NKD_KLEIN_WORKFLOW="${INSTALL_NKD_KLEIN_WORKFLOW:-1}"
 
@@ -51,6 +51,7 @@ INSTALL_OLLAMA="${INSTALL_OLLAMA:-1}"
 PULL_OLLAMA_MODELS="${PULL_OLLAMA_MODELS:-1}"
 OLLAMA_VISION_MODEL="${OLLAMA_VISION_MODEL:-qwen2.5vl:7b}"
 OLLAMA_VISION_FALLBACK_MODEL="${OLLAMA_VISION_FALLBACK_MODEL:-moondream:latest}"
+
 # Dolphin se usa como LLM de texto para reescribir/optimizar el prompt generado por el VLM.
 # Intentamos primero el Dolphin basado en Qwen solicitado; si Ollama no lo encuentra, usamos Dolphin Llama 3 oficial como fallback.
 OLLAMA_DOLPHIN_MODEL="${OLLAMA_DOLPHIN_MODEL:-${OLLAMA_TEXT_MODEL:-dolphin-2.9.2-qwen2:7b}}"
@@ -62,9 +63,8 @@ export OLLAMA_HOST OLLAMA_VISION_MODEL OLLAMA_VISION_FALLBACK_MODEL OLLAMA_DOLPH
 UPGRADE_TORCH_FOR_RTX50="${UPGRADE_TORCH_FOR_RTX50:-0}"
 
 if [ -z "${COMFYUI_MEMORY_ARGS:-}" ]; then
-  COMFYUI_MEMORY_ARGS="--cache-none --fast-disk --highvram --disable-auto-launch"
+    COMFYUI_MEMORY_ARGS="--cache-none --fast-disk --highvram --disable-auto-launch"
 fi
-
 CLI_ARGS="${CLI_ARGS:-$COMFYUI_MEMORY_ARGS}"
 PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 export COMFYUI_MEMORY_ARGS CLI_ARGS PYTORCH_CUDA_ALLOC_CONF
@@ -74,23 +74,24 @@ REQUIRED_FREE_GB="${REQUIRED_FREE_GB:-50}"
 HF_STAGING_DIR="${HF_STAGING_DIR:-${WORKSPACE_DIR}/.hf_downloads}"
 
 declare -a HF_MODELS=()
+
 ### End Configuration ###
 
 log() {
-  echo "[provision] $*"
-  mkdir -p "$(dirname "$SCRIPT_LOG")" 2>/dev/null || true
-  printf '[provision] %s\n' "$*" >> "$SCRIPT_LOG" 2>/dev/null || true
+    echo "[provision] $*"
+    mkdir -p "$(dirname "$SCRIPT_LOG")" 2>/dev/null || true
+    printf '[provision] %s\n' "$*" >> "$SCRIPT_LOG" 2>/dev/null || true
 }
 
 script_cleanup() {
-  rm -rf "$HF_SEMAPHORE_DIR"
+    rm -rf "$HF_SEMAPHORE_DIR"
 }
 
 script_error() {
-  local exit_code=$?
-  local line_number=$1
-  echo "[ERROR] El script falló en la línea ${line_number} con código de salida ${exit_code}" | tee -a "${MODEL_LOG:-/var/log/portal/comfyui.log}" || true
-  echo "[ERROR] Revisa también: ${SCRIPT_LOG} y ${HF_FAILURE_REPORT}" | tee -a "${MODEL_LOG:-/var/log/portal/comfyui.log}" || true
+    local exit_code=$?
+    local line_number=$1
+    echo "[ERROR] El script falló en la línea ${line_number} con código de salida ${exit_code}" | tee -a "${MODEL_LOG:-/var/log/portal/comfyui.log}" || true
+    echo "[ERROR] Revisa también: ${SCRIPT_LOG} y ${HF_FAILURE_REPORT}" | tee -a "${MODEL_LOG:-/var/log/portal/comfyui.log}" || true
 }
 
 trap script_cleanup EXIT
@@ -98,347 +99,369 @@ trap 'script_error $LINENO' ERR
 
 # Motor de instalación rápido usando UV o Pip
 fast_pip() {
-  if command -v uv &> /dev/null; then
-    uv pip install --no-cache-dir "$@"
-  else
-    python -m pip install --no-cache-dir "$@"
-  fi
+    if command -v uv &> /dev/null; then
+        uv pip install --no-cache-dir "$@"
+    else
+        python -m pip install --no-cache-dir "$@"
+    fi
 }
 
 main() {
-  activate_python_env
-  ensure_layout
-  : > "$HF_FAILURE_REPORT"
-  if [ -n "$HF_TOKEN" ]; then
-    log "HF_TOKEN disponible para descargas (valor oculto; compatible con token read-only)."
-  else
-    log "AVISO: HF_TOKEN vacío; los repositorios privados/gated fallarán."
-  fi
-  update_comfyui
-  install_base_python_deps
-  maybe_upgrade_torch_for_rtx50
-
-  download_workflows
-  install_custom_nodes
-  
-  # Instalar Ollama y modelos de visión para generar prompts desde imágenes.
-  install_and_setup_ollama
-
-  build_model_list
-  check_workspace_free_space
-  download_all_hf_models
-  create_model_aliases
-  write_ollama_prompt_helper
-  write_comfyui_memory_launchers
-
-  log "¡Provisioning completado! Workflow NKD Klein listo con nodos correctos y opción de IA local para analizar imágenes."
+    activate_python_env
+    ensure_layout
+    : > "$HF_FAILURE_REPORT"
+    
+    if [ -n "$HF_TOKEN" ]; then
+        log "HF_TOKEN disponible para descargas (valor oculto; compatible con token read-only)."
+    else
+        log "AVISO: HF_TOKEN vacío; los repositorios privados/gated fallarán."
+    fi
+    
+    update_comfyui
+    install_base_python_deps
+    maybe_upgrade_torch_for_rtx50
+    download_workflows
+    install_custom_nodes
+    
+    # Instalar Ollama y modelos de visión para generar prompts desde imágenes.
+    install_and_setup_ollama
+    build_model_list
+    check_workspace_free_space
+    download_all_hf_models
+    create_model_aliases
+    write_ollama_prompt_helper
+    write_comfyui_memory_launchers
+    
+    log "¡Provisioning completado! Workflow NKD Klein listo con nodos correctos y opción de IA local para analizar imágenes."
 }
 
 activate_python_env() {
-  if [ -f /venv/main/bin/activate ]; then
-    . /venv/main/bin/activate
-  elif [ -f "${COMFYUI_DIR}/venv/bin/activate" ]; then
-    . "${COMFYUI_DIR}/venv/bin/activate"
-  fi
+    if [ -f /venv/main/bin/activate ]; then
+        . /venv/main/bin/activate
+    elif [ -f "${COMFYUI_DIR}/venv/bin/activate" ]; then
+        . "${COMFYUI_DIR}/venv/bin/activate"
+    fi
 }
 
 update_comfyui() {
-  if [ "$UPDATE_COMFYUI" != "1" ] || [ ! -d "${COMFYUI_DIR}/.git" ]; then
-    return 0
-  fi
-
-  log "Actualizando ComfyUI core..."
-  set +e
-  git -C "$COMFYUI_DIR" pull --ff-only
-  local status=$?
-  set -e
-
-  if [ $status -ne 0 ]; then
-    log "ComfyUI está en detached HEAD o no puede hacer pull limpio; usando fetch + reset seguro."
-    git -C "$COMFYUI_DIR" fetch --depth 1 origin
-    local remote_head
-    remote_head=$(git -C "$COMFYUI_DIR" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || true)
-    if [ -n "$remote_head" ]; then
-      git -C "$COMFYUI_DIR" reset --hard "$remote_head"
-    else
-      git -C "$COMFYUI_DIR" reset --hard FETCH_HEAD
+    if [ "$UPDATE_COMFYUI" != "1" ] || [ ! -d "${COMFYUI_DIR}/.git" ]; then
+        return 0
     fi
-  fi
-
-  if [ -f "${COMFYUI_DIR}/requirements.txt" ]; then
-    fast_pip -r "${COMFYUI_DIR}/requirements.txt"
-  fi
+    
+    log "Actualizando ComfyUI core..."
+    set +e
+    git -C "$COMFYUI_DIR" pull --ff-only
+    local status=$?
+    set -e
+    
+    if [ $status -ne 0 ]; then
+        log "ComfyUI está en detached HEAD o no puede hacer pull limpio; usando fetch + reset seguro."
+        git -C "$COMFYUI_DIR" fetch --depth 1 origin
+        local remote_head
+        remote_head=$(git -C "$COMFYUI_DIR" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || true)
+        if [ -n "$remote_head" ]; then
+            git -C "$COMFYUI_DIR" reset --hard "$remote_head"
+        else
+            git -C "$COMFYUI_DIR" reset --hard FETCH_HEAD
+        fi
+    fi
+    
+    if [ -f "${COMFYUI_DIR}/requirements.txt" ]; then
+        fast_pip -r "${COMFYUI_DIR}/requirements.txt"
+    fi
 }
 
 check_workspace_free_space() {
-  if [ "${REQUIRED_FREE_GB}" = "0" ]; then return 0; fi
-  local free_gb
-  free_gb=$(df -BG "$WORKSPACE_DIR" | awk 'NR==2 {gsub(/G/, "", $4); print $4}')
-  free_gb="${free_gb:-0}"
-  if [ "$free_gb" -lt "$REQUIRED_FREE_GB" ]; then
-    log "ERROR: espacio libre insuficiente en ${WORKSPACE_DIR}: ${free_gb}GB disponibles, ${REQUIRED_FREE_GB}GB requeridos."
-    return 1
-  fi
-  log "Espacio libre OK en ${WORKSPACE_DIR}: ${free_gb}GB disponibles."
+    if [ "${REQUIRED_FREE_GB}" = "0" ]; then return 0; fi
+    
+    local free_gb
+    free_gb=$(df -BG "$WORKSPACE_DIR" | awk 'NR==2 {gsub(/G/, "", $4); print $4}')
+    free_gb="${free_gb:-0}"
+    
+    if [ "$free_gb" -lt "$REQUIRED_FREE_GB" ]; then
+        log "ERROR: espacio libre insuficiente en ${WORKSPACE_DIR}: ${free_gb}GB disponibles, ${REQUIRED_FREE_GB}GB requeridos."
+        return 1
+    fi
+    
+    log "Espacio libre OK en ${WORKSPACE_DIR}: ${free_gb}GB disponibles."
 }
 
 maybe_upgrade_torch_for_rtx50() {
-  if [ "$UPGRADE_TORCH_FOR_RTX50" != "1" ]; then return 0; fi
-  log "Actualizando PyTorch..."
-  fast_pip --upgrade --index-url https://download.pytorch.org/whl/cu128 torch torchvision torchaudio
+    if [ "$UPGRADE_TORCH_FOR_RTX50" != "1" ]; then return 0; fi
+    
+    log "Actualizando PyTorch..."
+    fast_pip --upgrade --index-url https://download.pytorch.org/whl/cu128 torch torchvision torchaudio
 }
 
 ensure_layout() {
-  mkdir -p "$WORKSPACE_DIR" "$COMFYUI_DIR" "$CUSTOM_NODES_DIR" "$WORKFLOW_DIR" \
-    "$MODELS_DIR/diffusion_models" "$MODELS_DIR/text_encoders" \
-    "$MODELS_DIR/vae" "$MODELS_DIR/loras" "$MODELS_DIR/background_removal" \
-    "$MODELS_DIR/diffusion_models/FLUX2" "$WORKSPACE_DIR/prompt_helpers" \
-    "$HF_SEMAPHORE_DIR" "$HF_HOME" "$HF_STAGING_DIR"
+    mkdir -p "$WORKSPACE_DIR" "$COMFYUI_DIR" "$CUSTOM_NODES_DIR" "$WORKFLOW_DIR" \
+        "$MODELS_DIR/diffusion_models" "$MODELS_DIR/text_encoders" \
+        "$MODELS_DIR/vae" "$MODELS_DIR/loras" "$MODELS_DIR/background_removal" \
+        "$MODELS_DIR/diffusion_models/FLUX2" "$WORKSPACE_DIR/prompt_helpers" \
+        "$HF_SEMAPHORE_DIR" "$HF_HOME" "$HF_STAGING_DIR"
 }
 
 install_base_python_deps() {
-  log "Instalando dependencias críticas de Python..."
-  if command -v uv &> /dev/null; then
-    uv pip install --no-cache-dir --upgrade pip setuptools wheel
-  else
-    python -m pip install --no-cache-dir --upgrade pip setuptools wheel
-  fi
-  
-  fast_pip --upgrade \
-    huggingface_hub hf_transfer hf-xet gguf safetensors \
-    accelerate transformers sentencepiece protobuf qwen-vl-utils rotary-embedding-torch
+    log "Instalando dependencias críticas de Python..."
+    if command -v uv &> /dev/null; then
+        uv pip install --no-cache-dir --upgrade pip setuptools wheel
+    else
+        python -m pip install --no-cache-dir --upgrade pip setuptools wheel
+    fi
+    
+    fast_pip --upgrade \
+        huggingface_hub hf_transfer hf-xet gguf safetensors \
+        accelerate transformers sentencepiece protobuf qwen-vl-utils rotary-embedding-torch
 }
 
 run_maybe_nonfatal() {
-  local description="$1"
-  shift
-  if "$@"; then return 0; fi
-  local status=$?
-  log "AVISO: fallo en ${description} (exit ${status})."
-  if [ "$SKIP_CUSTOM_NODE_ERRORS" = "1" ]; then
-    log "Continuando porque SKIP_CUSTOM_NODE_ERRORS=1."
-    return 0
-  fi
-  return "$status"
+    local description="$1"
+    shift
+    
+    if "$@"; then return 0; fi
+    local status=$?
+    
+    log "AVISO: fallo en ${description} (exit ${status})."
+    if [ "$SKIP_CUSTOM_NODE_ERRORS" = "1" ]; then
+        log "Continuando porque SKIP_CUSTOM_NODE_ERRORS=1."
+        return 0
+    fi
+    return "$status"
 }
 
 clone_or_update() {
-  local repo_url="$1"
-  local dir_name="$2"
-  local target_dir="${CUSTOM_NODES_DIR}/${dir_name}"
-
-  if ! git ls-remote --exit-code "$repo_url" HEAD >/dev/null 2>&1; then
-    log "AVISO: repo no accesible sin credenciales, se omite ${dir_name}: ${repo_url}"
-    return 1
-  fi
-
-  if [ -e "$target_dir" ] && [ ! -d "${target_dir}/.git" ]; then
-    log "AVISO: ${target_dir} existe pero no es un repo git; se mueve a custom_nodes_disabled."
-    mkdir -p "${COMFYUI_DIR}/custom_nodes_disabled"
-    mv "$target_dir" "${COMFYUI_DIR}/custom_nodes_disabled/${dir_name}_nongit_$(date +%Y%m%d_%H%M%S)"
-  fi
-
-  if [ -d "${target_dir}/.git" ]; then
-    git -C "$target_dir" fetch --depth 1 origin
-    local remote_head
-    remote_head=$(git -C "$target_dir" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || true)
-    if [ -n "$remote_head" ]; then
-      git -C "$target_dir" reset --hard "$remote_head"
-    else
-      git -C "$target_dir" reset --hard FETCH_HEAD
+    local repo_url="$1"
+    local dir_name="$2"
+    local target_dir="${CUSTOM_NODES_DIR}/${dir_name}"
+    
+    if ! git ls-remote --exit-code "$repo_url" HEAD >/dev/null 2>&1; then
+        log "AVISO: repo no accesible sin credenciales, se omite ${dir_name}: ${repo_url}"
+        return 1
     fi
-  else
-    git clone --depth 1 "$repo_url" "$target_dir"
-  fi
+    
+    if [ -e "$target_dir" ] && [ ! -d "${target_dir}/.git" ]; then
+        log "AVISO: ${target_dir} existe pero no es un repo git; se mueve a custom_nodes_disabled."
+        mkdir -p "${COMFYUI_DIR}/custom_nodes_disabled"
+        mv "$target_dir" "${COMFYUI_DIR}/custom_nodes_disabled/${dir_name}_nongit_$(date +%Y%m%d_%H%M%S)"
+    fi
+    
+    if [ -d "${target_dir}/.git" ]; then
+        git -C "$target_dir" fetch --depth 1 origin
+        local remote_head
+        remote_head=$(git -C "$target_dir" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || true)
+        if [ -n "$remote_head" ]; then
+            git -C "$target_dir" reset --hard "$remote_head"
+        else
+            git -C "$target_dir" reset --hard FETCH_HEAD
+        fi
+    else
+        git clone --depth 1 "$repo_url" "$target_dir"
+    fi
 }
 
 clone_or_update_safe() {
-  run_maybe_nonfatal "clone/update $2" clone_or_update "$1" "$2"
+    run_maybe_nonfatal "clone/update $2" clone_or_update "$1" "$2"
 }
 
 install_node_requirements() {
-  if [ -f "${1}/requirements.txt" ]; then
-    fast_pip -r "${1}/requirements.txt"
-  fi
+    if [ -f "${1}/requirements.txt" ]; then
+        fast_pip -r "${1}/requirements.txt"
+    fi
 }
 
 run_node_install_script() {
-  if [ -f "${1}/install.py" ]; then
-    python "${1}/install.py"
-  elif [ -f "${1}/install.sh" ]; then
-    bash "${1}/install.sh"
-  fi
+    if [ -f "${1}/install.py" ]; then
+        python "${1}/install.py"
+    elif [ -f "${1}/install.sh" ]; then
+        bash "${1}/install.sh"
+    fi
 }
 
 disable_custom_node_if_present() {
-  local src_dir="${CUSTOM_NODES_DIR}/${1}"
-  if [ -d "$src_dir" ]; then
-    mkdir -p "${COMFYUI_DIR}/custom_nodes_disabled"
-    mv "$src_dir" "${COMFYUI_DIR}/custom_nodes_disabled/${1}_$(date +%Y%m%d_%H%M%S)"
-  fi
+    local src_dir="${CUSTOM_NODES_DIR}/${1}"
+    if [ -d "$src_dir" ]; then
+        mkdir -p "${COMFYUI_DIR}/custom_nodes_disabled"
+        mv "$src_dir" "${COMFYUI_DIR}/custom_nodes_disabled/${1}_$(date +%Y%m%d_%H%M%S)"
+    fi
 }
 
 dedupe_comfyui_manager() {
-  if [ -d "${CUSTOM_NODES_DIR}/ComfyUI-Manager" ] && [ -d "${CUSTOM_NODES_DIR}/comfyui-manager" ]; then
-    disable_custom_node_if_present "comfyui-manager"
-  fi
+    if [ -d "${CUSTOM_NODES_DIR}/ComfyUI-Manager" ] && [ -d "${CUSTOM_NODES_DIR}/comfyui-manager" ]; then
+        disable_custom_node_if_present "comfyui-manager"
+    fi
 }
 
 install_custom_nodes() {
-  log "Clonando nodos personalizados requeridos por el workflow NKD Klein..."
-  dedupe_comfyui_manager
-
-  # Evitar repos antiguos o erróneos que pueden duplicar nodos o pedir credenciales.
-  if [ -d "${CUSTOM_NODES_DIR}/ComfyUI-Ollama" ] && [ ! -d "${CUSTOM_NODES_DIR}/comfyui-ollama/.git" ]; then
-    disable_custom_node_if_present "ComfyUI-Ollama"
-  fi
-  if [ -d "${CUSTOM_NODES_DIR}/comfyui-nkd-popup-preview" ] && [ ! -d "${CUSTOM_NODES_DIR}/ComfyUI-NKD-Preview-Tools/.git" ]; then
-    disable_custom_node_if_present "comfyui-nkd-popup-preview"
-  fi
-
-  if [ "$INSTALL_COMFYUI_MANAGER" = "1" ]; then
-    clone_or_update_safe "https://github.com/Comfy-Org/ComfyUI-Manager.git" "ComfyUI-Manager"
+    log "Clonando nodos personalizados requeridos por el workflow NKD Klein..."
+    
     dedupe_comfyui_manager
-  fi
-
-  if [ "$INSTALL_KJ_NODES" = "1" ]; then
-    clone_or_update_safe "https://github.com/kijai/ComfyUI-KJNodes.git" "ComfyUI-KJNodes"
-  fi
-  if [ "$INSTALL_NKD_KLEIN_TOOLS" = "1" ]; then
-    clone_or_update_safe "https://github.com/Nekodificador/ComfyUI-NKD-Klein-Tools.git" "ComfyUI-NKD-Klein-Tools"
-  fi
-  if [ "$INSTALL_NKD_PREVIEW_TOOLS" = "1" ]; then
-    clone_or_update_safe "https://github.com/Nekodificador/ComfyUI-NKD-Preview-Tools.git" "ComfyUI-NKD-Preview-Tools"
-  fi
-  if [ "$INSTALL_OLLAMA_NODE" = "1" ]; then
-    clone_or_update_safe "https://github.com/stavsap/comfyui-ollama.git" "comfyui-ollama"
-  fi
-  if [ "$INSTALL_CUSTOM_SCRIPTS" = "1" ]; then
-    clone_or_update_safe "https://github.com/pythongosssss/ComfyUI-Custom-Scripts.git" "ComfyUI-Custom-Scripts"
-  fi
-
-  # Extras opcionales. No son necesarios para el workflow adjunto.
-  if [ "$INSTALL_GGUF_NODE" = "1" ]; then
-    clone_or_update_safe "https://github.com/city96/ComfyUI-GGUF.git" "ComfyUI-GGUF"
-  fi
-  if [ "$INSTALL_EASY_USE" = "1" ]; then
-    clone_or_update_safe "https://github.com/yolain/ComfyUI-Easy-Use.git" "ComfyUI-Easy-Use"
-  fi
-  if [ "$INSTALL_ONE_NODE_FLUX_KLEIN" = "1" ]; then
-    clone_or_update_safe "https://github.com/yanokusnir-ai/one-node-flux-2-klein.git" "one-node-flux-2-klein"
-  fi
-
-  local node_dirs=(
-    "${CUSTOM_NODES_DIR}/ComfyUI-Manager"
-    "${CUSTOM_NODES_DIR}/ComfyUI-KJNodes"
-    "${CUSTOM_NODES_DIR}/ComfyUI-NKD-Klein-Tools"
-    "${CUSTOM_NODES_DIR}/ComfyUI-NKD-Preview-Tools"
-    "${CUSTOM_NODES_DIR}/comfyui-ollama"
-    "${CUSTOM_NODES_DIR}/ComfyUI-Custom-Scripts"
-    "${CUSTOM_NODES_DIR}/ComfyUI-GGUF"
-    "${CUSTOM_NODES_DIR}/ComfyUI-Easy-Use"
-    "${CUSTOM_NODES_DIR}/one-node-flux-2-klein"
-  )
-
-  log "Instalando librerías de los nodos presentes..."
-  for nd in "${node_dirs[@]}"; do
-    [ -d "$nd" ] || continue
-    run_maybe_nonfatal "reqs $nd" install_node_requirements "$nd"
-    run_maybe_nonfatal "script $nd" run_node_install_script "$nd"
-  done
+    
+    # Evitar repos antiguos o erróneos que pueden duplicar nodos o pedir credenciales.
+    if [ -d "${CUSTOM_NODES_DIR}/ComfyUI-Ollama" ] && [ ! -d "${CUSTOM_NODES_DIR}/comfyui-ollama/.git" ]; then
+        disable_custom_node_if_present "ComfyUI-Ollama"
+    fi
+    
+    if [ -d "${CUSTOM_NODES_DIR}/comfyui-nkd-popup-preview" ] && [ ! -d "${CUSTOM_NODES_DIR}/ComfyUI-NKD-Preview-Tools/.git" ]; then
+        disable_custom_node_if_present "comfyui-nkd-popup-preview"
+    fi
+    
+    if [ "$INSTALL_COMFYUI_MANAGER" = "1" ]; then
+        clone_or_update_safe "https://github.com/Comfy-Org/ComfyUI-Manager.git" "ComfyUI-Manager"
+        dedupe_comfyui_manager
+    fi
+    
+    if [ "$INSTALL_KJ_NODES" = "1" ]; then
+        clone_or_update_safe "https://github.com/kijai/ComfyUI-KJNodes.git" "ComfyUI-KJNodes"
+    fi
+    
+    if [ "$INSTALL_NKD_KLEIN_TOOLS" = "1" ]; then
+        clone_or_update_safe "https://github.com/Nekodificador/ComfyUI-NKD-Klein-Tools.git" "ComfyUI-NKD-Klein-Tools"
+    fi
+    
+    if [ "$INSTALL_NKD_PREVIEW_TOOLS" = "1" ]; then
+        clone_or_update_safe "https://github.com/Nekodificador/ComfyUI-NKD-Preview-Tools.git" "ComfyUI-NKD-Preview-Tools"
+    fi
+    
+    if [ "$INSTALL_NKD_SIGMAS_CURVE" = "1" ]; then
+        clone_or_update_safe "https://github.com/Nekodificador/ComfyUI-NKD-Sigmas-Curve.git" "ComfyUI-NKD-Sigmas-Curve"
+    fi
+    
+    if [ "$INSTALL_OLLAMA_NODE" = "1" ]; then
+        clone_or_update_safe "https://github.com/stavsap/comfyui-ollama.git" "comfyui-ollama"
+    fi
+    
+    if [ "$INSTALL_CUSTOM_SCRIPTS" = "1" ]; then
+        clone_or_update_safe "https://github.com/pythongosssss/ComfyUI-Custom-Scripts.git" "ComfyUI-Custom-Scripts"
+    fi
+    
+    # Extras opcionales. No son necesarios para el workflow adjunto.
+    if [ "$INSTALL_GGUF_NODE" = "1" ]; then
+        clone_or_update_safe "https://github.com/city96/ComfyUI-GGUF.git" "ComfyUI-GGUF"
+    fi
+    
+    if [ "$INSTALL_EASY_USE" = "1" ]; then
+        clone_or_update_safe "https://github.com/yolain/ComfyUI-Easy-Use.git" "ComfyUI-Easy-Use"
+    fi
+    
+    if [ "$INSTALL_ONE_NODE_FLUX_KLEIN" = "1" ]; then
+        clone_or_update_safe "https://github.com/yanokusnir-ai/one-node-flux-2-klein.git" "one-node-flux-2-klein"
+    fi
+    
+    local node_dirs=(
+        "${CUSTOM_NODES_DIR}/ComfyUI-Manager"
+        "${CUSTOM_NODES_DIR}/ComfyUI-KJNodes"
+        "${CUSTOM_NODES_DIR}/ComfyUI-NKD-Klein-Tools"
+        "${CUSTOM_NODES_DIR}/ComfyUI-NKD-Preview-Tools"
+        "${CUSTOM_NODES_DIR}/ComfyUI-NKD-Sigmas-Curve"
+        "${CUSTOM_NODES_DIR}/comfyui-ollama"
+        "${CUSTOM_NODES_DIR}/ComfyUI-Custom-Scripts"
+        "${CUSTOM_NODES_DIR}/ComfyUI-GGUF"
+        "${CUSTOM_NODES_DIR}/ComfyUI-Easy-Use"
+        "${CUSTOM_NODES_DIR}/one-node-flux-2-klein"
+    )
+    
+    log "Instalando librerías de los nodos presentes..."
+    for nd in "${node_dirs[@]}"; do
+        [ -d "$nd" ] || continue
+        run_maybe_nonfatal "reqs $nd" install_node_requirements "$nd"
+        run_maybe_nonfatal "script $nd" run_node_install_script "$nd"
+    done
 }
 
 pull_ollama_model() {
-  local model="$1"
-  local description="${2:-modelo Ollama}"
-  if [ -z "$model" ]; then
+    local model="$1"
+    local description="${2:-modelo Ollama}"
+    
+    if [ -z "$model" ]; then
+        return 1
+    fi
+    
+    log "Descargando ${description}: ${model}"
+    if ollama pull "$model" >>"${WORKSPACE_DIR}/ollama.log" 2>&1; then
+        return 0
+    fi
+    
+    log "AVISO: no se pudo descargar ${model}. Revisa ${WORKSPACE_DIR}/ollama.log."
     return 1
-  fi
-  log "Descargando ${description}: ${model}"
-  if ollama pull "$model" >>"${WORKSPACE_DIR}/ollama.log" 2>&1; then
-    return 0
-  fi
-  log "AVISO: no se pudo descargar ${model}. Revisa ${WORKSPACE_DIR}/ollama.log."
-  return 1
 }
 
 remember_prompt_refiner_model() {
-  local model="$1"
-  if [ -n "$model" ]; then
-    printf '%s
-' "$model" > "${WORKSPACE_DIR}/.ollama_prompt_refiner_model"
-  fi
+    local model="$1"
+    if [ -n "$model" ]; then
+        printf '%s\n' "$model" > "${WORKSPACE_DIR}/.ollama_prompt_refiner_model"
+    fi
 }
 
 install_and_setup_ollama() {
-  if [ "$INSTALL_OLLAMA" != "1" ]; then
-    log "Ollama desactivado por INSTALL_OLLAMA=0."
-    return 0
-  fi
-
-  log "Instalando Ollama local de forma silenciosa..."
-  curl -fsSL https://ollama.com/install.sh | sh >/dev/null 2>&1 || true
-
-  if ! command -v ollama >/dev/null 2>&1; then
-    log "AVISO: ollama no está disponible tras la instalación; se omiten modelos IA locales."
-    return 0
-  fi
-
-  log "Iniciando servicio de Ollama en segundo plano..."
-  if ! curl -s "http://${OLLAMA_HOST}/api/tags" >/dev/null 2>&1; then
-    ollama serve > "${WORKSPACE_DIR}/ollama.log" 2>&1 &
-  fi
-
-  log "Esperando a que Ollama responda en ${OLLAMA_HOST}..."
-  local timeout=60
-  while ! curl -s "http://${OLLAMA_HOST}/api/tags" >/dev/null 2>&1 && [ "$timeout" -gt 0 ]; do
-    sleep 1
-    timeout=$((timeout - 1))
-  done
-
-  if ! curl -s "http://${OLLAMA_HOST}/api/tags" >/dev/null 2>&1; then
-    log "AVISO: Ollama no respondió; ComfyUI arrancará igualmente. Revisa ${WORKSPACE_DIR}/ollama.log."
-    return 0
-  fi
-
-  if [ "$PULL_OLLAMA_MODELS" != "1" ]; then
-    log "PULL_OLLAMA_MODELS=0; no se descargan modelos Ollama."
-    return 0
-  fi
-
-  pull_ollama_model "$OLLAMA_VISION_MODEL" "modelo de visión principal para analizar imágenes" || true
-  pull_ollama_model "$OLLAMA_VISION_FALLBACK_MODEL" "modelo de visión ligero de reserva" || true
-
-  if pull_ollama_model "$OLLAMA_DOLPHIN_MODEL" "modelo Dolphin para reescritura de prompts"; then
-    remember_prompt_refiner_model "$OLLAMA_DOLPHIN_MODEL"
-  elif pull_ollama_model "$OLLAMA_DOLPHIN_FALLBACK_MODEL" "modelo Dolphin fallback para reescritura de prompts"; then
-    remember_prompt_refiner_model "$OLLAMA_DOLPHIN_FALLBACK_MODEL"
-  else
-    log "AVISO: no hay modelo Dolphin disponible; se mantiene solo el análisis visual."
-  fi
-
-  if [ -n "$OLLAMA_EXTRA_MODELS" ]; then
-    local extra_model
-    for extra_model in $OLLAMA_EXTRA_MODELS; do
-      pull_ollama_model "$extra_model" "modelo Ollama extra" || true
+    if [ "$INSTALL_OLLAMA" != "1" ]; then
+        log "Ollama desactivado por INSTALL_OLLAMA=0."
+        return 0
+    fi
+    
+    log "Instalando Ollama local de forma silenciosa..."
+    curl -fsSL https://ollama.com/install.sh | sh >/dev/null 2>&1 || true
+    
+    if ! command -v ollama >/dev/null 2>&1; then
+        log "AVISO: ollama no está disponible tras la instalación; se omiten modelos IA locales."
+        return 0
+    fi
+    
+    log "Iniciando servicio de Ollama en segundo plano..."
+    if ! curl -s "http://${OLLAMA_HOST}/api/tags" >/dev/null 2>&1; then
+        ollama serve > "${WORKSPACE_DIR}/ollama.log" 2>&1 &
+    fi
+    
+    log "Esperando a que Ollama responda en ${OLLAMA_HOST}..."
+    local timeout=60
+    while ! curl -s "http://${OLLAMA_HOST}/api/tags" >/dev/null 2>&1 && [ "$timeout" -gt 0 ]; do
+        sleep 1
+        timeout=$((timeout - 1))
     done
-  fi
+    
+    if ! curl -s "http://${OLLAMA_HOST}/api/tags" >/dev/null 2>&1; then
+        log "AVISO: Ollama no respondió; ComfyUI arrancará igualmente. Revisa ${WORKSPACE_DIR}/ollama.log."
+        return 0
+    fi
+    
+    if [ "$PULL_OLLAMA_MODELS" != "1" ]; then
+        log "PULL_OLLAMA_MODELS=0; no se descargan modelos Ollama."
+        return 0
+    fi
+    
+    pull_ollama_model "$OLLAMA_VISION_MODEL" "modelo de visión principal para analizar imágenes" || true
+    pull_ollama_model "$OLLAMA_VISION_FALLBACK_MODEL" "modelo de visión ligero de reserva" || true
+    
+    if pull_ollama_model "$OLLAMA_DOLPHIN_MODEL" "modelo Dolphin para reescritura de prompts"; then
+        remember_prompt_refiner_model "$OLLAMA_DOLPHIN_MODEL"
+    elif pull_ollama_model "$OLLAMA_DOLPHIN_FALLBACK_MODEL" "modelo Dolphin fallback para reescritura de prompts"; then
+        remember_prompt_refiner_model "$OLLAMA_DOLPHIN_FALLBACK_MODEL"
+    else
+        log "AVISO: no hay modelo Dolphin disponible; se mantiene solo el análisis visual."
+    fi
+    
+    if [ -n "$OLLAMA_EXTRA_MODELS" ]; then
+        local extra_model
+        for extra_model in $OLLAMA_EXTRA_MODELS; do
+            pull_ollama_model "$extra_model" "modelo Ollama extra" || true
+        done
+    fi
 }
 
 download_workflows() {
-  mkdir -p "$WORKFLOW_DIR"
-  if [ "$INSTALL_NKD_KLEIN_WORKFLOW" != "1" ]; then
-    return 0
-  fi
-
-  local workflow_file="${WORKFLOW_DIR}/NKD_Klein_Tools.json"
-  if [ -s "$workflow_file" ]; then
-    log "Workflow ya existe: $workflow_file"
-    return 0
-  fi
-
-  log "Instalando workflow NKD Klein Tools adjunto en $workflow_file"
-  cat <<'EOF_NKD_WORKFLOW_B64' | base64 -d | gzip -dc > "$workflow_file"
+    mkdir -p "$WORKFLOW_DIR"
+    
+    if [ "$INSTALL_NKD_KLEIN_WORKFLOW" != "1" ]; then
+        return 0
+    fi
+    
+    local workflow_file="${WORKFLOW_DIR}/NKD_Klein_Tools.json"
+    if [ -s "$workflow_file" ]; then
+        log "Workflow ya existe: $workflow_file"
+        return 0
+    fi
+    
+    log "Instalando workflow NKD Klein Tools adjunto en $workflow_file"
+    cat <<'EOF_NKD_WORKFLOW_B64' | base64 -d | gzip -dc > "$workflow_file"
 H4sIAJEYRWoC/+1dS4/kRnK+61cQJXh3ZtxVzWcVS/banpfG7Rn1jKdH2jW2hd4sMquaMyyyxEe3
 aoQ1FgvDVwO2LgYMGDr4sAcfjL3YezHg/if6A/ZPcERkkkwWWayqfqhnJA202918REZGxuOLyCD5
 1Qea1gv83kdazzPs8XTisL4/dd2+zSfDPuNT3h9x1x+aHrNcw+rt4fUJPwvSII7gLp0OhCzNTqLY
@@ -483,7 +506,7 @@ wSVh8IZrT5MgYyjNF6dxFqen8WIP/wKxa1jvSmAR41nC5ppYBeQv4rC6BffEeYp/nsfJG8FoyJZg
 JaVsjjhMPgX9hWuTpYbmT7IhXrVTXDwQwXEvFdctxHXHPSmoPalbYQjry0GME7ATbUJ+RWOLBWfw
 I4lzmBrSoWURwgGCqdSNijkP1iKeB2/RNDWY8xu+hIsiuhe0ZxrM8D5UDTGDvnbv3l/fu6f9TNgD
 XiZsYlCqdZ5yPD7HgRY58AnWWl0HwyYcrCYNlyjECNQ2qeQYZAPtTyfJn4mBjk6Daab9sSYGfMhC
-L8ctZKAWpKVNx1G4xBnyFK0C1hHkhvSE5UlhVlIsuchO0fCyJJjNeIK6gVcmaM7xlH5HIYFBnsO8
+L8ctZKAWpKVNx1G4xBnyFK0C1hHkhvSE5UlhVlIsushO0fCyJJjNeIK6gVcmaM7xlH5HIYFBnsO8
 OxuQrHUNSI7TjfjcS8Yq03Z1tRIy3gbzqXsT490gn3EDsQodeZn5a48Pv4/hSpq0pFZFI3TO0YoE
 RGRCtatFcRkISrsS5guRa4EuC/4iI5aam4fZoFNTmTW0JmuUdeoYzrhTX0f6JfXVrkGr4TZPczuq
 hrc9UNSlr/ZN6CuC7oNoGn9PdVVAq6dYKtZeAaxJJcZBX34ek3qm2p1796qrQEPp1UvgOsE9Yyit
@@ -607,214 +630,226 @@ EOF_NKD_WORKFLOW_B64
 }
 
 add_hf_model() {
-  HF_MODELS+=("${1}|${2}|${3}")
+    HF_MODELS+=("${1}|${2}|${3}")
 }
 
 build_model_list() {
-  HF_MODELS=()
-  
-  # Requerimientos del workflow NKD Klein adjunto.
-  # Se descarga el single-file FP8 base y se guarda con el nombre que espera el widget del workflow.
-  if [ "$DOWNLOAD_FLUX2_KLEIN_9B_FP8" = "1" ]; then
-    add_hf_model "black-forest-labs/FLUX.2-klein-base-9b-fp8" "flux-2-klein-base-9b-fp8.safetensors" "${MODELS_DIR}/diffusion_models/FLUX2/flux-2-klein-9b-fp8.safetensors"
-    add_hf_model "Comfy-Org/vae-text-encorder-for-flux-klein-9b" "split_files/text_encoders/qwen_3_8b_fp8mixed.safetensors" "${MODELS_DIR}/text_encoders/qwen_3_8b_fp8mixed.safetensors"
-    add_hf_model "Comfy-Org/flux2-dev" "split_files/vae/flux2-vae.safetensors" "${MODELS_DIR}/vae/flux2-vae.safetensors"
-  fi
-
-  # Extras de one-node-flux-2-klein. No aparecen como requeridos en el workflow adjunto.
-  if [ "$DOWNLOAD_ONE_NODE_EXTRAS" = "1" ]; then
-    log "Añadiendo recursos opcionales de One-Node Flux.2 Klein..."
-    add_hf_model "yanokusnir/flux-2-klein-one-node" "faceswap_flux_klein_v1.safetensors" "${MODELS_DIR}/loras/faceswap_flux_klein_v1.safetensors"
-    add_hf_model "yanokusnir/flux-2-klein-one-node" "bfs_head_swap_9b.safetensors" "${MODELS_DIR}/loras/bfs_head_swap_9b.safetensors"
-    add_hf_model "yanokusnir/flux-2-klein-one-node" "bfs_head_swap_4b.safetensors" "${MODELS_DIR}/loras/bfs_head_swap_4b.safetensors"
-    add_hf_model "yanokusnir/flux-2-klein-one-node" "pose_flux_klein_v1.safetensors" "${MODELS_DIR}/loras/pose_flux_klein_v1.safetensors"
-    add_hf_model "yanokusnir/flux-2-klein-one-node" "refcontrol_v2_poses_9b.safetensors" "${MODELS_DIR}/loras/refcontrol_v2_poses_9b.safetensors"
-    add_hf_model "Comfy-Org/BiRefNet" "birefnet.safetensors" "${MODELS_DIR}/background_removal/birefnet.safetensors"
-  fi
+    HF_MODELS=()
+    
+    # Requerimientos del workflow NKD Klein adjunto.
+    # Se descarga el single-file FP8 base y se guarda con el nombre que espera el widget del workflow.
+    if [ "$DOWNLOAD_FLUX2_KLEIN_9B_FP8" = "1" ]; then
+        add_hf_model "black-forest-labs/FLUX.2-klein-base-9b-fp8" "flux-2-klein-base-9b-fp8.safetensors" "${MODELS_DIR}/diffusion_models/FLUX2/flux-2-klein-9b-fp8.safetensors"
+        add_hf_model "Comfy-Org/vae-text-encorder-for-flux-klein-9b" "split_files/text_encoders/qwen_3_8b_fp8mixed.safetensors" "${MODELS_DIR}/text_encoders/qwen_3_8b_fp8mixed.safetensors"
+        add_hf_model "Comfy-Org/flux2-dev" "split_files/vae/flux2-vae.safetensors" "${MODELS_DIR}/vae/flux2-vae.safetensors"
+    fi
+    
+    # Extras de one-node-flux-2-klein. No aparecen como requeridos en el workflow adjunto.
+    if [ "$DOWNLOAD_ONE_NODE_EXTRAS" = "1" ]; then
+        log "Añadiendo recursos opcionales de One-Node Flux.2 Klein..."
+        add_hf_model "yanokusnir/flux-2-klein-one-node" "faceswap_flux_klein_v1.safetensors" "${MODELS_DIR}/loras/faceswap_flux_klein_v1.safetensors"
+        add_hf_model "yanokusnir/flux-2-klein-one-node" "bfs_head_swap_9b.safetensors" "${MODELS_DIR}/loras/bfs_head_swap_9b.safetensors"
+        add_hf_model "yanokusnir/flux-2-klein-one-node" "bfs_head_swap_4b.safetensors" "${MODELS_DIR}/loras/bfs_head_swap_4b.safetensors"
+        add_hf_model "yanokusnir/flux-2-klein-one-node" "pose_flux_klein_v1.safetensors" "${MODELS_DIR}/loras/pose_flux_klein_v1.safetensors"
+        add_hf_model "yanokusnir/flux-2-klein-one-node" "refcontrol_v2_poses_9b.safetensors" "${MODELS_DIR}/loras/refcontrol_v2_poses_9b.safetensors"
+        add_hf_model "Comfy-Org/BiRefNet" "birefnet.safetensors" "${MODELS_DIR}/background_removal/birefnet.safetensors"
+    fi
 }
 
 download_all_hf_models() {
-  if [ "${#HF_MODELS[@]}" -eq 0 ]; then return 0; fi
-  mkdir -p "$HF_STAGING_DIR"
-
-  if [ -n "$HF_TOKEN" ]; then
-    hf auth login --token "$HF_TOKEN" --add-to-git-credential false >/dev/null 2>&1 ||       log "AVISO: hf auth login no pudo validar/escribir credenciales; se seguirá pasando --token en cada descarga."
-  fi
-
-  log "Descargando ${#HF_MODELS[@]} archivos pesados con paralelismo activo (Máx: ${HF_MAX_PARALLEL})..."
-
-  local pids=()
-  local model repo file_path output_path
-
-  for model in "${HF_MODELS[@]}"; do
-    repo="${model%%|*}"
-    file_path="${model#*|}"
-    file_path="${file_path%%|*}"
-    output_path="${model##*|}"
-    download_hf_file "$repo" "$file_path" "$output_path" &
-    pids+=("$!")
-  done
-
-  local failed=0
-  for pid in "${pids[@]}"; do
-    if ! wait "$pid"; then failed=1; fi
-  done
-
-  if [ "$failed" -ne 0 ]; then
-    log "AVISO: una o más descargas de Hugging Face fallaron. Reporte: ${HF_FAILURE_REPORT}"
-    if [ "$ALLOW_HF_DOWNLOAD_FAILURES" = "1" ]; then
-      log "Continuando porque ALLOW_HF_DOWNLOAD_FAILURES=1. Cambia a 0 si quieres fallo estricto."
-      return 0
+    if [ "${#HF_MODELS[@]}" -eq 0 ]; then return 0; fi
+    
+    mkdir -p "$HF_STAGING_DIR"
+    
+    if [ -n "$HF_TOKEN" ]; then
+        hf auth login --token "$HF_TOKEN" --add-to-git-credential false >/dev/null 2>&1 || \
+            log "AVISO: hf auth login no pudo validar/escribir credenciales; se seguirá pasando --token en cada descarga."
     fi
-    return 1
-  fi
+    
+    log "Descargando ${#HF_MODELS[@]} archivos pesados con paralelismo activo (Máx: ${HF_MAX_PARALLEL})..."
+    
+    local pids=()
+    local model repo file_path output_path
+    
+    for model in "${HF_MODELS[@]}"; do
+        repo="${model%%|*}"
+        file_path="${model#*|}"
+        file_path="${file_path%%|*}"
+        output_path="${model##*|}"
+        download_hf_file "$repo" "$file_path" "$output_path" &
+        pids+=("$!")
+    done
+    
+    local failed=0
+    for pid in "${pids[@]}"; do
+        if ! wait "$pid"; then failed=1; fi
+    done
+    
+    if [ "$failed" -ne 0 ]; then
+        log "AVISO: una o más descargas de Hugging Face fallaron. Reporte: ${HF_FAILURE_REPORT}"
+        if [ "$ALLOW_HF_DOWNLOAD_FAILURES" = "1" ]; then
+            log "Continuando porque ALLOW_HF_DOWNLOAD_FAILURES=1. Cambia a 0 si quieres fallo estricto."
+            return 0
+        fi
+        return 1
+    fi
 }
 
 download_hf_file() {
-  local repo="$1"
-  local file_path="$2"
-  local output_path="$3"
-  local lockfile="${output_path}.lock"
-  local slot
-  local temp_dir
-  local attempt
-  local cmd_log
-  local status
-
-  slot=$(acquire_slot)
-  mkdir -p "$(dirname "$output_path")"
-
-  while ! mkdir "$lockfile" 2>/dev/null; do
-    sleep 1
-  done
-
-  if [ -s "$output_path" ]; then
+    local repo="$1"
+    local file_path="$2"
+    local output_path="$3"
+    local lockfile="${output_path}.lock"
+    local slot
+    local temp_dir
+    local attempt
+    local cmd_log
+    local status
+    
+    slot=$(acquire_slot)
+    mkdir -p "$(dirname "$output_path")"
+    
+    while ! mkdir "$lockfile" 2>/dev/null; do
+        sleep 1
+    done
+    
+    if [ -s "$output_path" ]; then
+        rmdir "$lockfile" || true
+        release_slot "$slot"
+        return 0
+    fi
+    
+    local hf_token_args=()
+    if [ -n "$HF_TOKEN" ]; then hf_token_args=(--token "$HF_TOKEN"); fi
+    
+    attempt=1
+    while [ "$attempt" -le "$HF_DOWNLOAD_RETRIES" ]; do
+        temp_dir=$(mktemp -d "${HF_STAGING_DIR}/download.XXXXXX")
+        cmd_log="${output_path}.download_attempt_${attempt}.log"
+        
+        if [ "$attempt" -eq 1 ]; then
+            log "Descargando vía hf_transfer/xet: ${repo}/${file_path}"
+            set +e
+            HF_HUB_ENABLE_HF_TRANSFER="$HF_HUB_ENABLE_HF_TRANSFER" HF_XET_HIGH_PERFORMANCE="$HF_XET_HIGH_PERFORMANCE" \
+                hf download "$repo" "$file_path" --repo-type model --local-dir "$temp_dir" "${hf_token_args[@]}" >"$cmd_log" 2>&1
+            status=$?
+            set -e
+        else
+            log "Reintentando descarga estándar sin hf_transfer/xet: ${repo}/${file_path} (intento ${attempt}/${HF_DOWNLOAD_RETRIES})"
+            set +e
+            HF_HUB_ENABLE_HF_TRANSFER=0 HF_XET_HIGH_PERFORMANCE=0 \
+                hf download "$repo" "$file_path" --repo-type model --local-dir "$temp_dir" "${hf_token_args[@]}" >"$cmd_log" 2>&1
+            status=$?
+            set -e
+        fi
+        
+        if [ "$status" -eq 0 ] && [ -f "${temp_dir}/${file_path}" ]; then
+            mv -f "${temp_dir}/${file_path}" "$output_path"
+            rm -rf "$temp_dir"
+            rmdir "$lockfile" || true
+            release_slot "$slot"
+            log "OK: ${output_path}"
+            return 0
+        fi
+        
+        if [ "$status" -eq 0 ] && [ -f "${temp_dir}/$(basename "$file_path")" ]; then
+            mv -f "${temp_dir}/$(basename "$file_path")" "$output_path"
+            rm -rf "$temp_dir"
+            rmdir "$lockfile" || true
+            release_slot "$slot"
+            log "OK: ${output_path}"
+            return 0
+        fi
+        
+        log "AVISO: fallo descargando ${repo}/${file_path} (exit ${status}). Últimas líneas de ${cmd_log}:"
+        tail -n 25 "$cmd_log" 2>/dev/null | sed -E 's/hf_[A-Za-z0-9_]+/hf_***REDACTED***/g' | while IFS= read -r line; do log "  $line"; done
+        
+        rm -rf "$temp_dir"
+        attempt=$((attempt + 1))
+        sleep 2
+    done
+    
+    {
+        echo "FAILED ${repo}/${file_path} -> ${output_path}"
+        echo "  Posibles causas: token sin acceso al repo gated, términos no aceptados, ruta de archivo inexistente, rate-limit/red, o incompatibilidad hf_transfer/xet."
+        echo "  Último log: ${cmd_log}"
+    } >> "$HF_FAILURE_REPORT" 2>/dev/null || true
+    
     rmdir "$lockfile" || true
     release_slot "$slot"
-    return 0
-  fi
-
-  local hf_token_args=()
-  if [ -n "$HF_TOKEN" ]; then hf_token_args=(--token "$HF_TOKEN"); fi
-
-  attempt=1
-  while [ "$attempt" -le "$HF_DOWNLOAD_RETRIES" ]; do
-    temp_dir=$(mktemp -d "${HF_STAGING_DIR}/download.XXXXXX")
-    cmd_log="${output_path}.download_attempt_${attempt}.log"
-
-    if [ "$attempt" -eq 1 ]; then
-      log "Descargando vía hf_transfer/xet: ${repo}/${file_path}"
-      set +e
-      HF_HUB_ENABLE_HF_TRANSFER="$HF_HUB_ENABLE_HF_TRANSFER" HF_XET_HIGH_PERFORMANCE="$HF_XET_HIGH_PERFORMANCE"         hf download "$repo" "$file_path" --repo-type model --local-dir "$temp_dir" "${hf_token_args[@]}" >"$cmd_log" 2>&1
-      status=$?
-      set -e
-    else
-      log "Reintentando descarga estándar sin hf_transfer/xet: ${repo}/${file_path} (intento ${attempt}/${HF_DOWNLOAD_RETRIES})"
-      set +e
-      HF_HUB_ENABLE_HF_TRANSFER=0 HF_XET_HIGH_PERFORMANCE=0         hf download "$repo" "$file_path" --repo-type model --local-dir "$temp_dir" "${hf_token_args[@]}" >"$cmd_log" 2>&1
-      status=$?
-      set -e
-    fi
-
-    if [ "$status" -eq 0 ] && [ -f "${temp_dir}/${file_path}" ]; then
-      mv -f "${temp_dir}/${file_path}" "$output_path"
-      rm -rf "$temp_dir"
-      rmdir "$lockfile" || true
-      release_slot "$slot"
-      log "OK: ${output_path}"
-      return 0
-    fi
-
-    if [ "$status" -eq 0 ] && [ -f "${temp_dir}/$(basename "$file_path")" ]; then
-      mv -f "${temp_dir}/$(basename "$file_path")" "$output_path"
-      rm -rf "$temp_dir"
-      rmdir "$lockfile" || true
-      release_slot "$slot"
-      log "OK: ${output_path}"
-      return 0
-    fi
-
-    log "AVISO: fallo descargando ${repo}/${file_path} (exit ${status}). Últimas líneas de ${cmd_log}:"
-    tail -n 25 "$cmd_log" 2>/dev/null | sed -E 's/hf_[A-Za-z0-9_]+/hf_***REDACTED***/g' | while IFS= read -r line; do log "  $line"; done
-    rm -rf "$temp_dir"
-    attempt=$((attempt + 1))
-    sleep 2
-  done
-
-  {
-    echo "FAILED ${repo}/${file_path} -> ${output_path}"
-    echo "  Posibles causas: token sin acceso al repo gated, términos no aceptados, ruta de archivo inexistente, rate-limit/red, o incompatibilidad hf_transfer/xet."
-    echo "  Último log: ${cmd_log}"
-  } >> "$HF_FAILURE_REPORT" 2>/dev/null || true
-
-  rmdir "$lockfile" || true
-  release_slot "$slot"
-  return 1
+    return 1
 }
 
 acquire_slot() {
-  local i slot
-  while true; do
-    i=1
-    while [ "$i" -le "$HF_MAX_PARALLEL" ]; do
-      slot="${HF_SEMAPHORE_DIR}/slot_${i}"
-      if mkdir "$slot" 2>/dev/null; then
-        echo "$slot"
-        return 0
-      fi
-      i=$((i + 1))
+    local i slot
+    while true; do
+        i=1
+        while [ "$i" -le "$HF_MAX_PARALLEL" ]; do
+            slot="${HF_SEMAPHORE_DIR}/slot_${i}"
+            if mkdir "$slot" 2>/dev/null; then
+                echo "$slot"
+                return 0
+            fi
+            i=$((i + 1))
+        done
+        sleep 0.2
     done
-    sleep 0.2
-  done
 }
 
 release_slot() {
-  rmdir "$1" 2>/dev/null || rm -rf "$1"
+    rmdir "$1" 2>/dev/null || rm -rf "$1"
 }
 
 create_symlink_or_copy() {
-  local source="$1"
-  local alias_path="$2"
-  [ -s "$source" ] || return 0
-  [ -e "$alias_path" ] && return 0
-  mkdir -p "$(dirname "$alias_path")"
-  ln -s "$source" "$alias_path" 2>/dev/null || cp -f "$source" "$alias_path" 2>/dev/null || true
+    local source="$1"
+    local alias_path="$2"
+    [ -s "$source" ] || return 0
+    [ -e "$alias_path" ] && return 0
+    mkdir -p "$(dirname "$alias_path")"
+    ln -s "$source" "$alias_path" 2>/dev/null || cp -f "$source" "$alias_path" 2>/dev/null || true
 }
 
 create_model_aliases() {
-  local klein_model="${MODELS_DIR}/diffusion_models/FLUX2/flux-2-klein-9b-fp8.safetensors"
-  create_symlink_or_copy "$klein_model" "${MODELS_DIR}/diffusion_models/flux-2-klein-9b-fp8.safetensors"
-  create_symlink_or_copy "$klein_model" "${MODELS_DIR}/diffusion_models/flux-2-klein-base-9b-fp8.safetensors"
+    local klein_model="${MODELS_DIR}/diffusion_models/FLUX2/flux-2-klein-9b-fp8.safetensors"
+    create_symlink_or_copy "$klein_model" "${MODELS_DIR}/diffusion_models/flux-2-klein-9b-fp8.safetensors"
+    create_symlink_or_copy "$klein_model" "${MODELS_DIR}/diffusion_models/flux-2-klein-base-9b-fp8.safetensors"
 }
 
 write_ollama_prompt_helper() {
-  mkdir -p "${WORKSPACE_DIR}/prompt_helpers"
-  cat > "${WORKSPACE_DIR}/prompt_helpers/klein_image_to_prompt_system.txt" <<'EOF_PROMPT'
+    mkdir -p "${WORKSPACE_DIR}/prompt_helpers"
+    
+    cat > "${WORKSPACE_DIR}/prompt_helpers/klein_image_to_prompt_system.txt" <<'EOF_PROMPT'
 You are an image-to-prompt assistant for FLUX.2 Klein in ComfyUI.
 Analyze the reference image and return one concise production prompt.
 Describe subject, action, composition, lens/camera feel, lighting, materials, colors, mood, and background.
 For inpainting/editing, write it as a direct instruction when the user asks for an edit.
 Do not mention that you are analyzing an image. Do not add markdown. Return only the prompt.
 EOF_PROMPT
-
-  cat > "${WORKSPACE_DIR}/analyze_image_to_klein_prompt.sh" <<'EOF_HELPER'
+    
+    cat > "${WORKSPACE_DIR}/analyze_image_to_klein_prompt.sh" <<'EOF_HELPER'
 #!/bin/bash
 set -euo pipefail
+
 IMAGE_PATH="${1:-}"
 shift || true
 USER_INSTRUCTION="${*:-Create a faithful FLUX.2 Klein prompt from this image.}"
 MODEL="${OLLAMA_VISION_MODEL:-qwen2.5vl:7b}"
 HOST="${OLLAMA_HOST:-127.0.0.1:11434}"
+
 if [ -z "$IMAGE_PATH" ] || [ ! -f "$IMAGE_PATH" ]; then
-  echo "Uso: $0 /ruta/imagen.png [instruccion opcional]" >&2
-  exit 2
+    echo "Uso: $0 /ruta/imagen.png [instruccion opcional]" >&2
+    exit 2
 fi
+
 python - "$IMAGE_PATH" "$MODEL" "$HOST" "$USER_INSTRUCTION" <<'PY_HELPER'
 import base64, json, sys, urllib.request
+
 image_path, model, host, instruction = sys.argv[1:5]
 with open(image_path, 'rb') as f:
     image_b64 = base64.b64encode(f.read()).decode('ascii')
+
 system = """You are an image-to-prompt assistant for FLUX.2 Klein in ComfyUI. Analyze the reference image and return one concise production prompt. Describe subject, action, composition, lens/camera feel, lighting, materials, colors, mood, and background. For inpainting/editing, write it as a direct instruction when the user asks for an edit. Do not mention that you are analyzing an image. Do not add markdown. Return only the prompt."""
+
 payload = {
     "model": model,
     "stream": False,
@@ -823,36 +858,45 @@ payload = {
         {"role": "user", "content": instruction, "images": [image_b64]},
     ],
 }
+
 req = urllib.request.Request(
     f"http://{host}/api/chat",
     data=json.dumps(payload).encode('utf-8'),
     headers={"Content-Type": "application/json"},
 )
+
 with urllib.request.urlopen(req, timeout=300) as resp:
     data = json.load(resp)
-print(data.get("message", {}).get("content", "").strip())
+    print(data.get("message", {}).get("content", "").strip())
 PY_HELPER
 EOF_HELPER
-  chmod +x "${WORKSPACE_DIR}/analyze_image_to_klein_prompt.sh"
-
-  cat > "${WORKSPACE_DIR}/refine_klein_prompt_with_dolphin.sh" <<'EOF_REFINER'
+    chmod +x "${WORKSPACE_DIR}/analyze_image_to_klein_prompt.sh"
+    
+    cat > "${WORKSPACE_DIR}/refine_klein_prompt_with_dolphin.sh" <<'EOF_REFINER'
 #!/bin/bash
 set -euo pipefail
+
 HOST="${OLLAMA_HOST:-127.0.0.1:11434}"
 MODEL_FILE="${WORKSPACE:-/workspace}/.ollama_prompt_refiner_model"
 MODEL="${OLLAMA_DOLPHIN_MODEL:-dolphin-2.9.2-qwen2:7b}"
+
 if [ -f "$MODEL_FILE" ]; then
-  MODEL="$(cat "$MODEL_FILE")"
+    MODEL="$(cat "$MODEL_FILE")"
 fi
+
 if [ "$#" -gt 0 ]; then
-  INPUT="$*"
+    INPUT="$*"
 else
-  INPUT="$(cat)"
+    INPUT="$(cat)"
 fi
+
 python - "$MODEL" "$HOST" "$INPUT" <<'PY_REFINER'
 import json, sys, urllib.request
+
 model, host, prompt = sys.argv[1:4]
+
 system = """You are a FLUX.2 Klein prompt refiner for ComfyUI. Rewrite the user's draft into one production-ready prompt. Preserve the intended edit, subject identity, composition, lighting, lens feel, colors, materials, and background. For inpainting, use direct imperative edit language. Keep it concise, concrete, and image-generation friendly. Do not add markdown, labels, explanations, safety commentary, or alternatives."""
+
 payload = {
     "model": model,
     "stream": False,
@@ -861,47 +905,53 @@ payload = {
         {"role": "user", "content": prompt},
     ],
 }
+
 req = urllib.request.Request(
     f"http://{host}/api/chat",
     data=json.dumps(payload).encode('utf-8'),
     headers={"Content-Type": "application/json"},
 )
+
 with urllib.request.urlopen(req, timeout=300) as resp:
     data = json.load(resp)
-print(data.get("message", {}).get("content", "").strip())
+    print(data.get("message", {}).get("content", "").strip())
 PY_REFINER
 EOF_REFINER
-  chmod +x "${WORKSPACE_DIR}/refine_klein_prompt_with_dolphin.sh"
-
-  cat > "${WORKSPACE_DIR}/analyze_image_to_klein_prompt_plus_dolphin.sh" <<'EOF_COMBINED'
+    chmod +x "${WORKSPACE_DIR}/refine_klein_prompt_with_dolphin.sh"
+    
+    cat > "${WORKSPACE_DIR}/analyze_image_to_klein_prompt_plus_dolphin.sh" <<'EOF_COMBINED'
 #!/bin/bash
 set -euo pipefail
+
 IMAGE_PATH="${1:-}"
 shift || true
 USER_INSTRUCTION="${*:-Create a faithful FLUX.2 Klein prompt from this image.}"
+
 if [ -z "$IMAGE_PATH" ] || [ ! -f "$IMAGE_PATH" ]; then
-  echo "Uso: $0 /ruta/imagen.png [instruccion opcional]" >&2
-  exit 2
+    echo "Uso: $0 /ruta/imagen.png [instruccion opcional]" >&2
+    exit 2
 fi
+
 DRAFT="$(${WORKSPACE:-/workspace}/analyze_image_to_klein_prompt.sh "$IMAGE_PATH" "$USER_INSTRUCTION")"
 printf '%s\n' "$DRAFT" | ${WORKSPACE:-/workspace}/refine_klein_prompt_with_dolphin.sh
 EOF_COMBINED
-  chmod +x "${WORKSPACE_DIR}/analyze_image_to_klein_prompt_plus_dolphin.sh"
+    chmod +x "${WORKSPACE_DIR}/analyze_image_to_klein_prompt_plus_dolphin.sh"
 }
 
 write_comfyui_memory_launchers() {
-  cat > "${WORKSPACE_DIR}/start_comfyui_light_ram.sh" <<EOF_LAUNCHER
+    cat > "${WORKSPACE_DIR}/start_comfyui_light_ram.sh" <<EOF_LAUNCHER
 #!/bin/bash
 # Forzar levantar el servicio de ollama al arrancar la instancia si se hubiera parado
 if ! pidof ollama >/dev/null; then
-  ollama serve > "${WORKSPACE_DIR}/ollama.log" 2>&1 &
-  sleep 3
+    ollama serve > "${WORKSPACE_DIR}/ollama.log" 2>&1 &
+    sleep 3
 fi
+
 cd "${COMFYUI_DIR}"
 if [ -f /venv/main/bin/activate ]; then . /venv/main/bin/activate; fi
 exec python main.py --listen 0.0.0.0 --port \${PORT:-8188} \${COMFYUI_MEMORY_ARGS} "\$@"
 EOF_LAUNCHER
-  chmod +x "${WORKSPACE_DIR}/start_comfyui_light_ram.sh"
+    chmod +x "${WORKSPACE_DIR}/start_comfyui_light_ram.sh"
 }
 
 main "$@"
