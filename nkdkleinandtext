@@ -38,29 +38,13 @@ INSTALL_NKD_SIGMAS_CURVE="${INSTALL_NKD_SIGMAS_CURVE:-1}"
 INSTALL_OLLAMA_NODE="${INSTALL_OLLAMA_NODE:-1}"
 INSTALL_CUSTOM_SCRIPTS="${INSTALL_CUSTOM_SCRIPTS:-1}"
 
-# === NODOS ADICIONALES - ALTA PRIORIDAD ===
-INSTALL_FLUX2KLEIN_ENHANCER="${INSTALL_FLUX2KLEIN_ENHANCER:-1}"
-INSTALL_INPAINT_CROP_STITCH="${INSTALL_INPAINT_CROP_STITCH:-1}"
-
-# === NODOS ADICIONALES - MEDIA PRIORIDAD ===
-INSTALL_MASQUERADE_NODES="${INSTALL_MASQUERADE_NODES:-1}"
-INSTALL_LAYER_STYLE="${INSTALL_LAYER_STYLE:-1}"
-
-# === NODOS ADICIONALES - BAJA PRIORIDAD ===
-INSTALL_ADVANCED_CONTROLNET="${INSTALL_ADVANCED_CONTROLNET:-1}"
-
-# Extras opcionales legacy
+# Estos extras no los requiere el workflow adjunto; quedan como opt-in.
 INSTALL_GGUF_NODE="${INSTALL_GGUF_NODE:-0}"
 INSTALL_EASY_USE="${INSTALL_EASY_USE:-0}"
 INSTALL_ONE_NODE_FLUX_KLEIN="${INSTALL_ONE_NODE_FLUX_KLEIN:-0}"
 DOWNLOAD_ONE_NODE_EXTRAS="${DOWNLOAD_ONE_NODE_EXTRAS:-0}"
 DOWNLOAD_FLUX2_KLEIN_9B_FP8="${DOWNLOAD_FLUX2_KLEIN_9B_FP8:-1}"
 INSTALL_NKD_KLEIN_WORKFLOW="${INSTALL_NKD_KLEIN_WORKFLOW:-1}"
-
-# === LoRAs ADICIONALES ===
-DOWNLOAD_CONSISTENCY_LORA="${DOWNLOAD_CONSISTENCY_LORA:-1}"
-DOWNLOAD_REFCONTROL_POSE_LORA="${DOWNLOAD_REFCONTROL_POSE_LORA:-1}"
-DOWNLOAD_REFCONTROL_DEPTH_LORA="${DOWNLOAD_REFCONTROL_DEPTH_LORA:-1}"
 
 # IA local para analizar imágenes y devolver prompts Klein.
 INSTALL_OLLAMA="${INSTALL_OLLAMA:-1}"
@@ -89,7 +73,7 @@ PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 export COMFYUI_MEMORY_ARGS CLI_ARGS PYTORCH_CUDA_ALLOC_CONF
 
 SKIP_CUSTOM_NODE_ERRORS="${SKIP_CUSTOM_NODE_ERRORS:-1}"
-REQUIRED_FREE_GB="${REQUIRED_FREE_GB:-80}"
+REQUIRED_FREE_GB="${REQUIRED_FREE_GB:-60}"
 HF_STAGING_DIR="${HF_STAGING_DIR:-${WORKSPACE_DIR}/.hf_downloads}"
 
 declare -a HF_MODELS=()
@@ -151,7 +135,7 @@ main() {
     write_ollama_prompt_helper
     write_comfyui_memory_launchers
     
-    log "¡Provisioning completado! Workflow NKD Klein + nodos mejorados (Enhancer, CropAndStitch, Masquerade, LayerStyle, ControlNet) + LoRAs (Consistency, RefControl)."
+    log "¡Provisioning completado! Workflow NKD Klein listo con modelos IA sin censura (Qwen3.5 + Qwen2.5-VL abliterated)."
 }
 
 activate_python_env() {
@@ -216,7 +200,6 @@ ensure_layout() {
     mkdir -p "$WORKSPACE_DIR" "$COMFYUI_DIR" "$CUSTOM_NODES_DIR" "$WORKFLOW_DIR" \
         "$MODELS_DIR/diffusion_models" "$MODELS_DIR/text_encoders" \
         "$MODELS_DIR/vae" "$MODELS_DIR/loras" "$MODELS_DIR/background_removal" \
-        "$MODELS_DIR/controlnet" \
         "$MODELS_DIR/diffusion_models/FLUX2" "$WORKSPACE_DIR/prompt_helpers" \
         "$HF_SEMAPHORE_DIR" "$HF_HOME" "$HF_STAGING_DIR"
 }
@@ -231,8 +214,7 @@ install_base_python_deps() {
     
     fast_pip --upgrade \
         huggingface_hub hf_transfer hf-xet gguf safetensors \
-        accelerate transformers sentencepiece protobuf qwen-vl-utils rotary-embedding-torch \
-        opencv-python-headless pillow scikit-image scipy
+        accelerate transformers sentencepiece protobuf qwen-vl-utils rotary-embedding-torch
 }
 
 run_maybe_nonfatal() {
@@ -313,7 +295,7 @@ dedupe_comfyui_manager() {
 }
 
 install_custom_nodes() {
-    log "Clonando nodos personalizados requeridos por el workflow NKD Klein y mejoras..."
+    log "Clonando nodos personalizados requeridos por el workflow NKD Klein..."
     
     dedupe_comfyui_manager
     
@@ -326,7 +308,6 @@ install_custom_nodes() {
         disable_custom_node_if_present "comfyui-nkd-popup-preview"
     fi
     
-    # === NODOS BASE ===
     if [ "$INSTALL_COMFYUI_MANAGER" = "1" ]; then
         clone_or_update_safe "https://github.com/Comfy-Org/ComfyUI-Manager.git" "ComfyUI-Manager"
         dedupe_comfyui_manager
@@ -356,30 +337,7 @@ install_custom_nodes() {
         clone_or_update_safe "https://github.com/pythongosssss/ComfyUI-Custom-Scripts.git" "ComfyUI-Custom-Scripts"
     fi
     
-    # === ALTA PRIORIDAD ===
-    if [ "$INSTALL_FLUX2KLEIN_ENHANCER" = "1" ]; then
-        clone_or_update_safe "https://github.com/capitan01R/ComfyUI-Flux2Klein-Enhancer.git" "ComfyUI-Flux2Klein-Enhancer"
-    fi
-    
-    if [ "$INSTALL_INPAINT_CROP_STITCH" = "1" ]; then
-        clone_or_update_safe "https://github.com/lquesada/ComfyUI-Inpaint-CropAndStitch.git" "ComfyUI-Inpaint-CropAndStitch"
-    fi
-    
-    # === MEDIA PRIORIDAD ===
-    if [ "$INSTALL_MASQUERADE_NODES" = "1" ]; then
-        clone_or_update_safe "https://github.com/BadCafeCode/masquerade-nodes-comfyui.git" "masquerade-nodes-comfyui"
-    fi
-    
-    if [ "$INSTALL_LAYER_STYLE" = "1" ]; then
-        clone_or_update_safe "https://github.com/chflame163/ComfyUI_LayerStyle.git" "ComfyUI_LayerStyle"
-    fi
-    
-    # === BAJA PRIORIDAD ===
-    if [ "$INSTALL_ADVANCED_CONTROLNET" = "1" ]; then
-        clone_or_update_safe "https://github.com/Kosinkadink/ComfyUI-Advanced-ControlNet.git" "ComfyUI-Advanced-ControlNet"
-    fi
-    
-    # === EXTRAS OPCIONALES LEGACY ===
+    # Extras opcionales. No son necesarios para el workflow adjunto.
     if [ "$INSTALL_GGUF_NODE" = "1" ]; then
         clone_or_update_safe "https://github.com/city96/ComfyUI-GGUF.git" "ComfyUI-GGUF"
     fi
@@ -400,11 +358,6 @@ install_custom_nodes() {
         "${CUSTOM_NODES_DIR}/ComfyUI-NKD-Sigmas-Curve"
         "${CUSTOM_NODES_DIR}/comfyui-ollama"
         "${CUSTOM_NODES_DIR}/ComfyUI-Custom-Scripts"
-        "${CUSTOM_NODES_DIR}/ComfyUI-Flux2Klein-Enhancer"
-        "${CUSTOM_NODES_DIR}/ComfyUI-Inpaint-CropAndStitch"
-        "${CUSTOM_NODES_DIR}/masquerade-nodes-comfyui"
-        "${CUSTOM_NODES_DIR}/ComfyUI_LayerStyle"
-        "${CUSTOM_NODES_DIR}/ComfyUI-Advanced-ControlNet"
         "${CUSTOM_NODES_DIR}/ComfyUI-GGUF"
         "${CUSTOM_NODES_DIR}/ComfyUI-Easy-Use"
         "${CUSTOM_NODES_DIR}/one-node-flux-2-klein"
@@ -687,30 +640,14 @@ build_model_list() {
     HF_MODELS=()
     
     # Requerimientos del workflow NKD Klein adjunto.
+    # Se descarga el modelo FLUX.2 Klein 9B completo (no FP8) desde HuggingFace
     if [ "$DOWNLOAD_FLUX2_KLEIN_9B_FP8" = "1" ]; then
-        add_hf_model "black-forest-labs/FLUX.2-klein-base-9b-fp8" "flux-2-klein-base-9b-fp8.safetensors" "${MODELS_DIR}/diffusion_models/FLUX2/flux-2-klein-9b-fp8.safetensors"
+        add_hf_model "black-forest-labs/FLUX.2-klein-9B" "flux-2-klein-9b.safetensors" "${MODELS_DIR}/diffusion_models/FLUX2/flux-2-klein-9b.safetensors"
         add_hf_model "Comfy-Org/vae-text-encorder-for-flux-klein-9b" "split_files/text_encoders/qwen_3_8b_fp8mixed.safetensors" "${MODELS_DIR}/text_encoders/qwen_3_8b_fp8mixed.safetensors"
         add_hf_model "Comfy-Org/flux2-dev" "split_files/vae/flux2-vae.safetensors" "${MODELS_DIR}/vae/flux2-vae.safetensors"
     fi
     
-    # === ALTA PRIORIDAD: Consistency LoRA ===
-    if [ "$DOWNLOAD_CONSISTENCY_LORA" = "1" ]; then
-        log "Añadiendo Consistency LoRA para Flux.2 Klein (estabilidad en ediciones iterativas)..."
-        add_hf_model "dx8152/Flux2-Klein-9B-Consistency" "Klein-consistency.safetensors" "${MODELS_DIR}/loras/Klein-consistency.safetensors"
-    fi
-    
-    # === BAJA PRIORIDAD: RefControl LoRAs ===
-    if [ "$DOWNLOAD_REFCONTROL_POSE_LORA" = "1" ]; then
-        log "Añadiendo RefControl Pose LoRA para Flux.2 Klein..."
-        add_hf_model "thedeoxen/refcontrol-FLUX.2-klein-9B-reference-pose-lora" "refcontrol_pose.safetensors" "${MODELS_DIR}/loras/refcontrol_pose.safetensors"
-    fi
-    
-    if [ "$DOWNLOAD_REFCONTROL_DEPTH_LORA" = "1" ]; then
-        log "Añadiendo RefControl Depth LoRA para Flux.2 Klein..."
-        add_hf_model "thedeoxen/refcontrol-FLUX.2-klein-9B-reference-depth-lora" "refcontrol_depth.safetensors" "${MODELS_DIR}/loras/refcontrol_depth.safetensors"
-    fi
-    
-    # Extras legacy de one-node-flux-2-klein.
+    # Extras de one-node-flux-2-klein. No aparecen como requeridos en el workflow adjunto.
     if [ "$DOWNLOAD_ONE_NODE_EXTRAS" = "1" ]; then
         log "Añadiendo recursos opcionales de One-Node Flux.2 Klein..."
         add_hf_model "yanokusnir/flux-2-klein-one-node" "faceswap_flux_klein_v1.safetensors" "${MODELS_DIR}/loras/faceswap_flux_klein_v1.safetensors"
@@ -876,8 +813,8 @@ create_symlink_or_copy() {
 }
 
 create_model_aliases() {
-    local klein_model="${MODELS_DIR}/diffusion_models/FLUX2/flux-2-klein-9b-fp8.safetensors"
-    create_symlink_or_copy "$klein_model" "${MODELS_DIR}/diffusion_models/flux-2-klein-9b-fp8.safetensors"
+    local klein_model="${MODELS_DIR}/diffusion_models/FLUX2/flux-2-klein-9b.safetensors"
+    create_symlink_or_copy "$klein_model" "${MODELS_DIR}/diffusion_models/flux-2-klein-9b.safetensors"
     create_symlink_or_copy "$klein_model" "${MODELS_DIR}/diffusion_models/flux-2-klein-base-9b-fp8.safetensors"
 }
 
