@@ -49,13 +49,16 @@ INSTALL_NKD_KLEIN_WORKFLOW="${INSTALL_NKD_KLEIN_WORKFLOW:-1}"
 # IA local para analizar imágenes y devolver prompts Klein.
 INSTALL_OLLAMA="${INSTALL_OLLAMA:-1}"
 PULL_OLLAMA_MODELS="${PULL_OLLAMA_MODELS:-1}"
-OLLAMA_VISION_MODEL="${OLLAMA_VISION_MODEL:-qwen2.5vl:7b}"
-OLLAMA_VISION_FALLBACK_MODEL="${OLLAMA_VISION_FALLBACK_MODEL:-moondream:latest}"
 
-# Dolphin se usa como LLM de texto para reescribir/optimizar el prompt generado por el VLM.
-# Intentamos primero el Dolphin basado en Qwen solicitado; si Ollama no lo encuentra, usamos Dolphin Llama 3 oficial como fallback.
-OLLAMA_DOLPHIN_MODEL="${OLLAMA_DOLPHIN_MODEL:-${OLLAMA_TEXT_MODEL:-dolphin-2.9.2-qwen2:7b}}"
-OLLAMA_DOLPHIN_FALLBACK_MODEL="${OLLAMA_DOLPHIN_FALLBACK_MODEL:-dolphin-llama3:8b}"
+# MODELOS SIN CENSURA MÁS NUEVOS Y POTENTES
+# Modelo de visión para análisis de imágenes (Qwen2.5-VL abliterated)
+OLLAMA_VISION_MODEL="${OLLAMA_VISION_MODEL:-huihui_ai/qwen2.5-vl-abliterated}"
+OLLAMA_VISION_FALLBACK_MODEL="${OLLAMA_VISION_FALLBACK_MODEL:-huihui_ai/qwen2.5-vl-abliterated:7b}"
+
+# Modelo de texto para refinamiento de prompts (Qwen3.5 abliterated - el más potente)
+OLLAMA_DOLPHIN_MODEL="${OLLAMA_DOLPHIN_MODEL:-huihui_ai/qwen3.5-abliterated}"
+OLLAMA_DOLPHIN_FALLBACK_MODEL="${OLLAMA_DOLPHIN_FALLBACK_MODEL:-goonsai/qwen2.5-3B-goonsai-nsfw-100k}"
+
 OLLAMA_EXTRA_MODELS="${OLLAMA_EXTRA_MODELS:-}"
 OLLAMA_HOST="${OLLAMA_HOST:-127.0.0.1:11434}"
 export OLLAMA_HOST OLLAMA_VISION_MODEL OLLAMA_VISION_FALLBACK_MODEL OLLAMA_DOLPHIN_MODEL OLLAMA_DOLPHIN_FALLBACK_MODEL OLLAMA_EXTRA_MODELS
@@ -132,7 +135,7 @@ main() {
     write_ollama_prompt_helper
     write_comfyui_memory_launchers
     
-    log "¡Provisioning completado! Workflow NKD Klein listo con nodos correctos y opción de IA local para analizar imágenes."
+    log "¡Provisioning completado! Workflow NKD Klein listo con modelos IA sin censura (Qwen3.5 + Qwen2.5-VL abliterated)."
 }
 
 activate_python_env() {
@@ -428,15 +431,15 @@ install_and_setup_ollama() {
         return 0
     fi
     
-    pull_ollama_model "$OLLAMA_VISION_MODEL" "modelo de visión principal para analizar imágenes" || true
-    pull_ollama_model "$OLLAMA_VISION_FALLBACK_MODEL" "modelo de visión ligero de reserva" || true
+    pull_ollama_model "$OLLAMA_VISION_MODEL" "modelo de visión SIN CENSURA para analizar imágenes (Qwen2.5-VL abliterated)" || true
+    pull_ollama_model "$OLLAMA_VISION_FALLBACK_MODEL" "modelo de visión de reserva" || true
     
-    if pull_ollama_model "$OLLAMA_DOLPHIN_MODEL" "modelo Dolphin para reescritura de prompts"; then
+    if pull_ollama_model "$OLLAMA_DOLPHIN_MODEL" "modelo SIN CENSURA para reescritura de prompts (Qwen3.5 abliterated)"; then
         remember_prompt_refiner_model "$OLLAMA_DOLPHIN_MODEL"
-    elif pull_ollama_model "$OLLAMA_DOLPHIN_FALLBACK_MODEL" "modelo Dolphin fallback para reescritura de prompts"; then
+    elif pull_ollama_model "$OLLAMA_DOLPHIN_FALLBACK_MODEL" "modelo fallback SIN CENSURA para reescritura de prompts (Goonsai especializado)"; then
         remember_prompt_refiner_model "$OLLAMA_DOLPHIN_FALLBACK_MODEL"
     else
-        log "AVISO: no hay modelo Dolphin disponible; se mantiene solo el análisis visual."
+        log "AVISO: no hay modelo sin censura disponible; se mantiene solo el análisis visual."
     fi
     
     if [ -n "$OLLAMA_EXTRA_MODELS" ]; then
@@ -506,7 +509,7 @@ wSVh8IZrT5MgYyjNF6dxFqen8WIP/wKxa1jvSmAR41nC5ppYBeQv4rC6BffEeYp/nsfJG8FoyJZg
 JaVsjjhMPgX9hWuTpYbmT7IhXrVTXDwQwXEvFdctxHXHPSmoPalbYQjry0GME7ATbUJ+RWOLBWfw
 I4lzmBrSoWURwgGCqdSNijkP1iKeB2/RNDWY8xu+hIsiuhe0ZxrM8D5UDTGDvnbv3l/fu6f9TNgD
 XiZsYlCqdZ5yPD7HgRY58AnWWl0HwyYcrCYNlyjECNQ2qeQYZAPtTyfJn4mBjk6Daab9sSYGfMhC
-L8ctZKAWpKVNx1G4xBnyFK0C1hHkhvSE5UlhVlIsushO0fCyJJjNeIK6gVcmaM7xlH5HIYFBnsO8
+L8ctZKAWpKVNx1G4xBnyFK0C1hHkhvSE5UlhVlIsuchO0fCyJJjNeIK6gVcmaM7xlH5HIYFBnsO8
 OxuQrHUNSI7TjfjcS8Yq03Z1tRIy3gbzqXsT490gn3EDsQodeZn5a48Pv4/hSpq0pFZFI3TO0YoE
 RGRCtatFcRkISrsS5guRa4EuC/4iI5aam4fZoFNTmTW0JmuUdeoYzrhTX0f6JfXVrkGr4TZPczuq
 hrc9UNSlr/ZN6CuC7oNoGn9PdVVAq6dYKtZeAaxJJcZBX34ek3qm2p1796qrQEPp1UvgOsE9Yyit
@@ -833,7 +836,7 @@ set -euo pipefail
 IMAGE_PATH="${1:-}"
 shift || true
 USER_INSTRUCTION="${*:-Create a faithful FLUX.2 Klein prompt from this image.}"
-MODEL="${OLLAMA_VISION_MODEL:-qwen2.5vl:7b}"
+MODEL="${OLLAMA_VISION_MODEL:-huihui_ai/qwen2.5-vl-abliterated}"
 HOST="${OLLAMA_HOST:-127.0.0.1:11434}"
 
 if [ -z "$IMAGE_PATH" ] || [ ! -f "$IMAGE_PATH" ]; then
@@ -878,7 +881,7 @@ set -euo pipefail
 
 HOST="${OLLAMA_HOST:-127.0.0.1:11434}"
 MODEL_FILE="${WORKSPACE:-/workspace}/.ollama_prompt_refiner_model"
-MODEL="${OLLAMA_DOLPHIN_MODEL:-dolphin-2.9.2-qwen2:7b}"
+MODEL="${OLLAMA_DOLPHIN_MODEL:-huihui_ai/qwen3.5-abliterated}"
 
 if [ -f "$MODEL_FILE" ]; then
     MODEL="$(cat "$MODEL_FILE")"
