@@ -1,0 +1,427 @@
+#!/bin/bash
+set -euo pipefail
+
+### Configuration ###
+WORKSPACE_DIR="${WORKSPACE:-/workspace}"
+COMFYUI_DIR="${COMFYUI_DIR:-${WORKSPACE_DIR}/ComfyUI}"
+MODELS_DIR="${MODELS_DIR:-${COMFYUI_DIR}/models}"
+WORKFLOW_DIR="${WORKFLOW_DIR:-${COMFYUI_DIR}/user/default/workflows}"
+CUSTOM_NODES_DIR="${CUSTOM_NODES_DIR:-${COMFYUI_DIR}/custom_nodes}"
+SCRIPT_LOG="${SCRIPT_LOG:-${WORKSPACE_DIR}/provisioning_script.log}"
+HF_SEMAPHORE_DIR="${WORKSPACE_DIR}/hf_download_sem_$$"
+HF_FAILURE_REPORT="${HF_FAILURE_REPORT:-${WORKSPACE_DIR}/hf_download_failures.txt}"
+
+# Descargas simultáneas en paralelo.
+HF_MAX_PARALLEL="${HF_MAX_PARALLEL:-2}"
+HF_TOKEN="${HF_TOKEN:-${HUGGING_FACE_HUB_TOKEN:-}}"
+HUGGING_FACE_HUB_TOKEN="${HUGGING_FACE_HUB_TOKEN:-$HF_TOKEN}"
+HF_HOME="${HF_HOME:-${WORKSPACE_DIR}/.cache/huggingface}"
+HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER:-1}"
+HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"
+HF_DOWNLOAD_RETRIES="${HF_DOWNLOAD_RETRIES:-2}"
+ALLOW_HF_DOWNLOAD_FAILURES="${ALLOW_HF_DOWNLOAD_FAILURES:-1}"
+GIT_TERMINAL_PROMPT=0
+
+export HF_TOKEN HUGGING_FACE_HUB_TOKEN HF_HOME HF_HUB_ENABLE_HF_TRANSFER HF_XET_HIGH_PERFORMANCE GIT_TERMINAL_PROMPT
+
+# Configuración de instalaciones
+UPDATE_COMFYUI="${UPDATE_COMFYUI:-1}"
+INSTALL_COMFYUI_MANAGER="${INSTALL_COMFYUI_MANAGER:-1}"
+INSTALL_VHS="${INSTALL_VHS:-1}" # VideoHelperSuite es esencial para video
+INSTALL_SEEDVR2="${INSTALL_SEEDVR2:-1}"
+
+# RTX 5090: 32GB VRAM, podemos usar FP16 sin problemas y argumentos de alta VRAM
+UPGRADE_TORCH_FOR_RTX50="${UPGRADE_TORCH_FOR_RTX50:-1}"
+if [ -z "${COMFYUI_MEMORY_ARGS:-}" ]; then
+    # RTX 5090 tiene 32GB de VRAM, --highvram es ideal para cargar modelos FP16 de 7B (16.5GB) directamente en VRAM
+    COMFYUI_MEMORY_ARGS="--highvram --fast --disable-auto-launch"
+fi
+CLI_ARGS="${CLI_ARGS:-$COMFYUI_MEMORY_ARGS}"
+PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+export COMFYUI_MEMORY_ARGS CLI_ARGS PYTORCH_CUDA_ALLOC_CONF
+
+SKIP_CUSTOM_NODE_ERRORS="${SKIP_CUSTOM_NODE_ERRORS:-1}"
+REQUIRED_FREE_GB="${REQUIRED_FREE_GB:-50}"
+HF_STAGING_DIR="${HF_STAGING_DIR:-${WORKSPACE_DIR}/.hf_downloads}"
+
+declare -a HF_MODELS=()
+### End Configuration ###
+
+log() {
+    echo "[provision] $*"
+    mkdir -p "$(dirname "$SCRIPT_LOG")" 2>/dev/null || true
+    printf '[provision] %s\n' "$*" >> "$SCRIPT_LOG" 2>/dev/null || true
+}
+
+script_cleanup() {
+    rm -rf "$HF_SEMAPHORE_DIR"
+}
+
+script_error() {
+    local exit_code=$?
+    local line_number=$1
+    echo "[ERROR] El script falló en la línea ${line_number} con código de salida ${exit_code}" | tee -a "${MODEL_LOG:-/var/log/portal/comfyui.log}" || true
+    echo "[ERROR] Revisa también: ${SCRIPT_LOG} y ${HF_FAILURE_REPORT}" | tee -a "${MODEL_LOG:-/var/log/portal/comfyui.log}" || true
+}
+
+trap script_cleanup EXIT
+trap 'script_error $LINENO' ERR
+
+fast_pip() {
+    if command -v uv &> /dev/null; then
+        uv pip install --no-cache-dir "$@"
+    else
+        python -m pip install --no-cache-dir "$@"
+    fi
+}
+
+main() {
+    activate_python_env
+    ensure_layout
+    : > "$HF_FAILURE_REPORT"
+    
+    if [ -n "$HF_TOKEN" ]; then
+        log "HF_TOKEN disponible para descargas."
+    else
+        log "AVISO: HF_TOKEN vacío; asegúrate de tener aceptados los términos de los modelos gated si fueran necesarios."
+    fi
+
+    update_comfyui
+    install_base_python_deps
+    maybe_upgrade_torch_for_rtx50
+    install_custom_nodes
+    build_model_list
+    check_workspace_free_space
+    download_all_hf_models
+    write_comfyui_memory_launchers
+    
+    log "¡Provisioning completado! Entorno listo exclusivamente para SeedVR2 Video/Image Upscaler en RTX 5090."
+}
+
+activate_python_env() {
+    if [ -f /venv/main/bin/activate ]; then
+        . /venv/main/bin/activate
+    elif [ -f "${COMFYUI_DIR}/venv/bin/activate" ]; then
+        . "${COMFYUI_DIR}/venv/bin/activate"
+    fi
+}
+
+update_comfyui() {
+    if [ "$UPDATE_COMFYUI" != "1" ] || [ ! -d "${COMFYUI_DIR}/.git" ]; then
+        return 0
+    fi
+    log "Actualizando ComfyUI core..."
+    set +e
+    git -C "$COMFYUI_DIR" pull --ff-only
+    local status=$?
+    set -e
+    if [ $status -ne 0 ]; then
+        log "ComfyUI está en detached HEAD o no puede hacer pull limpio; usando fetch + reset seguro."
+        git -C "$COMFYUI_DIR" fetch --depth 1 origin
+        local remote_head
+        remote_head=$(git -C "$COMFYUI_DIR" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || true)
+        if [ -n "$remote_head" ]; then
+            git -C "$COMFYUI_DIR" reset --hard "$remote_head"
+        else
+            git -C "$COMFYUI_DIR" reset --hard FETCH_HEAD
+        fi
+    fi
+    if [ -f "${COMFYUI_DIR}/requirements.txt" ]; then
+        fast_pip -r "${COMFYUI_DIR}/requirements.txt"
+    fi
+}
+
+check_workspace_free_space() {
+    if [ "${REQUIRED_FREE_GB}" = "0" ]; then return 0; fi
+    local free_gb
+    free_gb=$(df -BG "$WORKSPACE_DIR" | awk 'NR==2 {gsub(/G/, "", $4); print $4}')
+    free_gb="${free_gb:-0}"
+    if [ "$free_gb" -lt "$REQUIRED_FREE_GB" ]; then
+        log "ERROR: espacio libre insuficiente en ${WORKSPACE_DIR}: ${free_gb}GB disponibles, ${REQUIRED_FREE_GB}GB requeridos."
+        return 1
+    fi
+    log "Espacio libre OK en ${WORKSPACE_DIR}: ${free_gb}GB disponibles."
+}
+
+maybe_upgrade_torch_for_rtx50() {
+    if [ "$UPGRADE_TORCH_FOR_RTX50" != "1" ]; then return 0; fi
+    log "Actualizando PyTorch para compatibilidad RTX 5090 (CUDA 12.8+)..."
+    fast_pip --upgrade --index-url https://download.pytorch.org/whl/cu128 torch torchvision torchaudio
+}
+
+ensure_layout() {
+    mkdir -p "$WORKSPACE_DIR" "$COMFYUI_DIR" "$CUSTOM_NODES_DIR" "$WORKFLOW_DIR" \
+        "$MODELS_DIR/SEEDVR2" "$MODELS_DIR/vae" "$HF_SEMAPHORE_DIR" "$HF_HOME" "$HF_STAGING_DIR"
+}
+
+install_base_python_deps() {
+    log "Instalando dependencias críticas de Python..."
+    if command -v uv &> /dev/null; then
+        uv pip install --no-cache-dir --upgrade pip setuptools wheel
+    else
+        python -m pip install --no-cache-dir --upgrade pip setuptools wheel
+    fi
+    fast_pip --upgrade \
+        huggingface_hub hf_transfer hf-xet safetensors \
+        omegaconf diffusers peft rotary_embedding_torch opencv-python gguf
+}
+
+run_maybe_nonfatal() {
+    local description="$1"
+    shift
+    if "$@"; then return 0; fi
+    local status=$?
+    log "AVISO: fallo en ${description} (exit ${status})."
+    if [ "$SKIP_CUSTOM_NODE_ERRORS" = "1" ]; then
+        log "Continuando porque SKIP_CUSTOM_NODE_ERRORS=1."
+        return 0
+    fi
+    return "$status"
+}
+
+clone_or_update() {
+    local repo_url="$1"
+    local dir_name="$2"
+    local target_dir="${CUSTOM_NODES_DIR}/${dir_name}"
+    if ! git ls-remote --exit-code "$repo_url" HEAD >/dev/null 2>&1; then
+        log "AVISO: repo no accesible, se omite ${dir_name}: ${repo_url}"
+        return 1
+    fi
+    if [ -e "$target_dir" ] && [ ! -d "${target_dir}/.git" ]; then
+        log "AVISO: ${target_dir} existe pero no es un repo git; se mueve a custom_nodes_disabled."
+        mkdir -p "${COMFYUI_DIR}/custom_nodes_disabled"
+        mv "$target_dir" "${COMFYUI_DIR}/custom_nodes_disabled/${dir_name}_nongit_$(date +%Y%m%d_%H%M%S)"
+    fi
+    if [ -d "${target_dir}/.git" ]; then
+        git -C "$target_dir" fetch --depth 1 origin
+        local remote_head
+        remote_head=$(git -C "$target_dir" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || true)
+        if [ -n "$remote_head" ]; then
+            git -C "$target_dir" reset --hard "$remote_head"
+        else
+            git -C "$target_dir" reset --hard FETCH_HEAD
+        fi
+    else
+        git clone --depth 1 "$repo_url" "$target_dir"
+    fi
+}
+
+clone_or_update_safe() {
+    run_maybe_nonfatal "clone/update $2" clone_or_update "$1" "$2"
+}
+
+install_node_requirements() {
+    if [ -f "${1}/requirements.txt" ]; then
+        fast_pip -r "${1}/requirements.txt"
+    fi
+}
+
+run_node_install_script() {
+    if [ -f "${1}/install.py" ]; then
+        python "${1}/install.py"
+    elif [ -f "${1}/install.sh" ]; then
+        bash "${1}/install.sh"
+    fi
+}
+
+install_custom_nodes() {
+    log "Clonando nodos personalizados para SeedVR2 Upscaler..."
+    
+    if [ "$INSTALL_COMFYUI_MANAGER" = "1" ]; then
+        clone_or_update_safe "https://github.com/Comfy-Org/ComfyUI-Manager.git" "ComfyUI-Manager"
+    fi
+    
+    if [ "$INSTALL_VHS" = "1" ]; then
+        clone_or_update_safe "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git" "ComfyUI-VideoHelperSuite"
+    fi
+    
+    if [ "$INSTALL_SEEDVR2" = "1" ]; then
+        clone_or_update_safe "https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler.git" "ComfyUI-SeedVR2_VideoUpscaler"
+    fi
+
+    local node_dirs=(
+        "${CUSTOM_NODES_DIR}/ComfyUI-Manager"
+        "${CUSTOM_NODES_DIR}/ComfyUI-VideoHelperSuite"
+        "${CUSTOM_NODES_DIR}/ComfyUI-SeedVR2_VideoUpscaler"
+    )
+    
+    log "Instalando librerías de los nodos presentes..."
+    for nd in "${node_dirs[@]}"; do
+        [ -d "$nd" ] || continue
+        run_maybe_nonfatal "reqs $nd" install_node_requirements "$nd"
+        run_maybe_nonfatal "script $nd" run_node_install_script "$nd"
+    done
+}
+
+add_hf_model() {
+    HF_MODELS+=("${1}|${2}|${3}")
+}
+
+build_model_list() {
+    HF_MODELS=()
+    log "Configurando descarga de modelos FP16 (óptimos para RTX 5090 con 32GB VRAM)..."
+    
+    # Modelos principales SeedVR2 FP16 (máxima calidad, ~16.5GB cada uno)
+    add_hf_model "numz/SeedVR2_comfyUI" "seedvr2_ema_7b_fp16.safetensors" "${MODELS_DIR}/SEEDVR2/seedvr2_ema_7b_fp16.safetensors"
+    add_hf_model "numz/SeedVR2_comfyUI" "seedvr2_ema_7b_sharp_fp16.safetensors" "${MODELS_DIR}/SEEDVR2/seedvr2_ema_7b_sharp_fp16.safetensors"
+    
+    # Modelo 3B FP16 como alternativa más ligera si se necesita velocidad extrema
+    add_hf_model "numz/SeedVR2_comfyUI" "seedvr2_ema_3b_fp16.safetensors" "${MODELS_DIR}/SEEDVR2/seedvr2_ema_3b_fp16.safetensors"
+    
+    # VAE oficial en FP16
+    add_hf_model "numz/SeedVR2_comfyUI" "ema_vae_fp16.safetensors" "${MODELS_DIR}/vae/ema_vae_fp16.safetensors"
+}
+
+download_all_hf_models() {
+    if [ "${#HF_MODELS[@]}" -eq 0 ]; then return 0; fi
+    mkdir -p "$HF_STAGING_DIR"
+    
+    if [ -n "$HF_TOKEN" ]; then
+        hf auth login --token "$HF_TOKEN" --add-to-git-credential false >/dev/null 2>&1 || \
+        log "AVISO: hf auth login no pudo validar credenciales; se seguirá pasando --token en cada descarga."
+    fi
+    
+    log "Descargando ${#HF_MODELS[@]} archivos con paralelismo activo (Máx: ${HF_MAX_PARALLEL})..."
+    local pids=()
+    local model repo file_path output_path
+    
+    for model in "${HF_MODELS[@]}"; do
+        repo="${model%%|*}"
+        file_path="${model#*|}"
+        file_path="${file_path%%|*}"
+        output_path="${model##*|}"
+        download_hf_file "$repo" "$file_path" "$output_path" &
+        pids+=("$!")
+    done
+    
+    local failed=0
+    for pid in "${pids[@]}"; do
+        if ! wait "$pid"; then failed=1; fi
+    done
+    
+    if [ "$failed" -ne 0 ]; then
+        log "AVISO: una o más descargas de Hugging Face fallaron. Reporte: ${HF_FAILURE_REPORT}"
+        if [ "$ALLOW_HF_DOWNLOAD_FAILURES" = "1" ]; then
+            log "Continuando porque ALLOW_HF_DOWNLOAD_FAILURES=1."
+            return 0
+        fi
+        return 1
+    fi
+}
+
+download_hf_file() {
+    local repo="$1"
+    local file_path="$2"
+    local output_path="$3"
+    local lockfile="${output_path}.lock"
+    local slot
+    local temp_dir
+    local attempt
+    local cmd_log
+    local status
+    
+    slot=$(acquire_slot)
+    mkdir -p "$(dirname "$output_path")"
+    
+    while ! mkdir "$lockfile" 2>/dev/null; do
+        sleep 1
+    done
+    
+    if [ -s "$output_path" ]; then
+        rmdir "$lockfile" || true
+        release_slot "$slot"
+        return 0
+    fi
+    
+    local hf_token_args=()
+    if [ -n "$HF_TOKEN" ]; then hf_token_args=(--token "$HF_TOKEN"); fi
+    
+    attempt=1
+    while [ "$attempt" -le "$HF_DOWNLOAD_RETRIES" ]; do
+        temp_dir=$(mktemp -d "${HF_STAGING_DIR}/download.XXXXXX")
+        cmd_log="${output_path}.download_attempt_${attempt}.log"
+        
+        if [ "$attempt" -eq 1 ]; then
+            log "Descargando vía hf_transfer/xet: ${repo}/${file_path}"
+            set +e
+            HF_HUB_ENABLE_HF_TRANSFER="$HF_HUB_ENABLE_HF_TRANSFER" HF_XET_HIGH_PERFORMANCE="$HF_XET_HIGH_PERFORMANCE" \
+                hf download "$repo" "$file_path" --repo-type model --local-dir "$temp_dir" "${hf_token_args[@]}" >"$cmd_log" 2>&1
+            status=$?
+            set -e
+        else
+            log "Reintentando descarga estándar sin hf_transfer/xet: ${repo}/${file_path} (intento ${attempt}/${HF_DOWNLOAD_RETRIES})"
+            set +e
+            HF_HUB_ENABLE_HF_TRANSFER=0 HF_XET_HIGH_PERFORMANCE=0 \
+                hf download "$repo" "$file_path" --repo-type model --local-dir "$temp_dir" "${hf_token_args[@]}" >"$cmd_log" 2>&1
+            status=$?
+            set -e
+        fi
+        
+        if [ "$status" -eq 0 ] && [ -f "${temp_dir}/${file_path}" ]; then
+            mv -f "${temp_dir}/${file_path}" "$output_path"
+            rm -rf "$temp_dir"
+            rmdir "$lockfile" || true
+            release_slot "$slot"
+            log "OK: ${output_path}"
+            return 0
+        fi
+        
+        if [ "$status" -eq 0 ] && [ -f "${temp_dir}/$(basename "$file_path")" ]; then
+            mv -f "${temp_dir}/$(basename "$file_path")" "$output_path"
+            rm -rf "$temp_dir"
+            rmdir "$lockfile" || true
+            release_slot "$slot"
+            log "OK: ${output_path}"
+            return 0
+        fi
+        
+        log "AVISO: fallo descargando ${repo}/${file_path} (exit ${status}). Últimas líneas de ${cmd_log}:"
+        tail -n 25 "$cmd_log" 2>/dev/null | sed -E 's/hf_[A-Za-z0-9_]+/hf_***REDACTED***/g' | while IFS= read -r line; do log "  $line"; done
+        rm -rf "$temp_dir"
+        attempt=$((attempt + 1))
+        sleep 2
+    done
+    
+    {
+        echo "FAILED ${repo}/${file_path} -> ${output_path}"
+        echo "  Posibles causas: token sin acceso, términos no aceptados, ruta inexistente, rate-limit, o incompatibilidad hf_transfer/xet."
+        echo "  Último log: ${cmd_log}"
+    } >> "$HF_FAILURE_REPORT" 2>/dev/null || true
+    
+    rmdir "$lockfile" || true
+    release_slot "$slot"
+    return 1
+}
+
+acquire_slot() {
+    local i slot
+    while true; do
+        i=1
+        while [ "$i" -le "$HF_MAX_PARALLEL" ]; do
+            slot="${HF_SEMAPHORE_DIR}/slot_${i}"
+            if mkdir "$slot" 2>/dev/null; then
+                echo "$slot"
+                return 0
+            fi
+            i=$((i + 1))
+        done
+        sleep 0.2
+    done
+}
+
+release_slot() {
+    rmdir "$1" 2>/dev/null || rm -rf "$1"
+}
+
+write_comfyui_memory_launchers() {
+    cat > "${WORKSPACE_DIR}/start_comfyui_seedvr2.sh" <<EOF_LAUNCHER
+#!/bin/bash
+cd "${COMFYUI_DIR}"
+if [ -f /venv/main/bin/activate ]; then . /venv/main/bin/activate; fi
+# RTX 5090: --highvram permite cargar los modelos FP16 de 16.5GB directamente en VRAM para máxima velocidad y calidad
+exec python main.py --listen 0.0.0.0 --port \${PORT:-8188} \${COMFYUI_MEMORY_ARGS} "\$@"
+EOF_LAUNCHER
+    chmod +x "${WORKSPACE_DIR}/start_comfyui_seedvr2.sh"
+}
+
+main "$@"
