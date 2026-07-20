@@ -46,13 +46,22 @@ CLI_ARGS="${CLI_ARGS:-$COMFYUI_MEMORY_ARGS}"
 PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 export COMFYUI_MEMORY_ARGS CLI_ARGS PYTORCH_CUDA_ALLOC_CONF
 
-INSTALL_SEEDVR2="${INSTALL_SEEDVR2:-0}"
+# SeedVR2 queda activado por defecto. El token HF se conserva sin cambios.
+INSTALL_SEEDVR2="${INSTALL_SEEDVR2:-1}"
+DOWNLOAD_SEEDVR2_MODELS="${DOWNLOAD_SEEDVR2_MODELS:-1}"
+SEEDVR2_REPO_URL="${SEEDVR2_REPO_URL:-https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler.git}"
+SEEDVR2_DIR_NAME="${SEEDVR2_DIR_NAME:-seedvr2_videoupscaler}"
+SEEDVR2_DIR="${CUSTOM_NODES_DIR}/${SEEDVR2_DIR_NAME}"
+
+# Los errores de nodos opcionales pueden ignorarse; SeedVR2 se instala y valida de forma estricta.
 SKIP_CUSTOM_NODE_ERRORS="${SKIP_CUSTOM_NODE_ERRORS:-1}"
 REQUIRED_FREE_GB="${REQUIRED_FREE_GB:-60}"
 HF_STAGING_DIR="${HF_STAGING_DIR:-${WORKSPACE_DIR}/.hf_downloads}"
 
 WORKFLOW_URL_IDEOGRAM4="https://raw.githubusercontent.com/AcademiaSD/comfyui_AcademiaSD/main/example_workflows/AcademiaSD_Ideogram-4_v16_Inpaint.json"
 WORKFLOW_FILE_IDEOGRAM4="${WORKFLOW_DIR}/AcademiaSD_Ideogram-4_v16_Inpaint.json"
+WORKFLOW_URL_SEEDVR2="https://raw.githubusercontent.com/numz/ComfyUI-SeedVR2_VideoUpscaler/main/example_workflows/SeedVR2_HD_video_upscale.json"
+WORKFLOW_FILE_SEEDVR2="${WORKFLOW_DIR}/SeedVR2_HD_video_upscale.json"
 
 declare -a HF_MODELS=()
 ### End Configuration ###
@@ -83,22 +92,32 @@ fast_pip() {
   fi
 }
 
+fast_pip_uninstall() {
+  if command -v uv &> /dev/null; then
+    uv pip uninstall "$@"
+  else
+    python -m pip uninstall -y "$@"
+  fi
+}
+
 main() {
   activate_python_env
   ensure_layout
+  ensure_system_video_deps
   update_comfyui
   install_base_python_deps
   maybe_upgrade_torch_for_rtx50
 
   download_workflows
   install_custom_nodes
+  validate_seedvr2_import
 
   build_model_list
   check_workspace_free_space
   download_all_hf_models
   write_comfyui_memory_launchers
 
-  log "¡Provisioning completado con éxito con todos los requerimientos de One-Node Flux.2 Klein 9B!"
+  log "Provisioning completado: One-Node Flux.2 Klein 9B + SeedVR2 HD Video Upscale listos."
 }
 
 activate_python_env() {
@@ -106,6 +125,21 @@ activate_python_env() {
     . /venv/main/bin/activate
   elif [ -f "${COMFYUI_DIR}/venv/bin/activate" ]; then
     . "${COMFYUI_DIR}/venv/bin/activate"
+  fi
+}
+
+ensure_system_video_deps() {
+  if command -v apt-get >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
+    log "Comprobando FFmpeg y librerías de vídeo del sistema..."
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y --no-install-recommends ffmpeg libgl1 libglib2.0-0
+    rm -rf /var/lib/apt/lists/*
+  fi
+
+  if ! command -v ffmpeg >/dev/null 2>&1; then
+    log "ERROR: FFmpeg no está disponible y es necesario para LoadVideo/SaveVideo."
+    return 1
   fi
 }
 
@@ -150,7 +184,7 @@ ensure_layout() {
   mkdir -p "$COMFYUI_DIR" "$CUSTOM_NODES_DIR" "$WORKFLOW_DIR" \
     "$MODELS_DIR/diffusion_models" "$MODELS_DIR/text_encoders" \
     "$MODELS_DIR/vae" "$MODELS_DIR/loras" "$MODELS_DIR/background_removal" \
-    "$HF_SEMAPHORE_DIR" "$HF_HOME" "$HF_STAGING_DIR"
+    "$MODELS_DIR/SEEDVR2" "$HF_SEMAPHORE_DIR" "$HF_HOME" "$HF_STAGING_DIR"
 }
 
 install_base_python_deps() {
@@ -170,6 +204,7 @@ run_maybe_nonfatal() {
   local description="$1"
   shift
   if "$@"; then return 0; fi
+  log "AVISO: falló ${description}."
   if [ "$SKIP_CUSTOM_NODE_ERRORS" = "1" ]; then return 0; fi
   return 1
 }
@@ -180,9 +215,14 @@ clone_or_update() {
   local target_dir="${CUSTOM_NODES_DIR}/${dir_name}"
 
   if [ -d "${target_dir}/.git" ]; then
+    git -C "$target_dir" remote set-url origin "$repo_url"
     git -C "$target_dir" fetch --depth 1 origin
-    git -C "$target_dir" reset --hard origin/HEAD
+    git -C "$target_dir" reset --hard FETCH_HEAD
   else
+    if [ -e "$target_dir" ]; then
+      mkdir -p "${COMFYUI_DIR}/custom_nodes_disabled"
+      mv "$target_dir" "${COMFYUI_DIR}/custom_nodes_disabled/${dir_name}_incomplete_$(date +%Y%m%d_%H%M%S)"
+    fi
     # Eliminados clones recursivos para que la clonación de Git vaya a toda velocidad
     git clone --depth 1 "$repo_url" "$target_dir"
   fi
@@ -206,6 +246,96 @@ run_node_install_script() {
   fi
 }
 
+install_seedvr2_requirements() {
+  local requirements_file="${SEEDVR2_DIR}/requirements.txt"
+  local filtered_requirements="${WORKSPACE_DIR}/.seedvr2_requirements_without_torch.txt"
+
+  mkdir -p "$WORKSPACE_DIR"
+  if [ ! -f "$requirements_file" ]; then
+    log "ERROR: no existe $requirements_file"
+    return 1
+  fi
+
+  # No reinstalar torch/torchvision: la imagen de Vast ya incluye un par CUDA compatible.
+  # Reinstalarlos desde un requirements.txt sin índice CUDA suele provocar el Import Failed.
+  awk '
+    BEGIN { IGNORECASE=1 }
+    !/^[[:space:]]*torch([[:space:]]|$|[<>=!~])/ &&
+    !/^[[:space:]]*torchvision([[:space:]]|$|[<>=!~])/
+  ' "$requirements_file" > "$filtered_requirements"
+
+  fast_pip -r "$filtered_requirements"
+  rm -f "$filtered_requirements"
+  sanitize_broken_torchao
+}
+
+sanitize_broken_torchao() {
+  local test_log="${WORKSPACE_DIR}/seedvr2_diffusers_import.log"
+
+  if python - <<'PY_CHECK' >"$test_log" 2>&1
+from diffusers.models.autoencoders.vae import DecoderOutput, DiagonalGaussianDistribution
+print("diffusers import OK")
+PY_CHECK
+  then
+    rm -f "$test_log"
+    return 0
+  fi
+
+  if grep -qi "torchao" "$test_log" && python -m pip show torchao >/dev/null 2>&1; then
+    log "Detectado torchao incompatible con diffusers; se elimina porque SeedVR2 no lo necesita."
+    fast_pip_uninstall torchao
+    if python - <<'PY_CHECK' >>"$test_log" 2>&1
+from diffusers.models.autoencoders.vae import DecoderOutput, DiagonalGaussianDistribution
+print("diffusers import OK after removing torchao")
+PY_CHECK
+    then
+      rm -f "$test_log"
+      return 0
+    fi
+  fi
+
+  log "ERROR al importar diffusers para SeedVR2:"
+  cat "$test_log"
+  return 1
+}
+
+validate_seedvr2_import() {
+  if [ "$INSTALL_SEEDVR2" != "1" ]; then
+    return 0
+  fi
+
+  log "Validando imports de torch, torchvision y SeedVR2..."
+  (
+    cd "$COMFYUI_DIR"
+    PYTHONPATH="${COMFYUI_DIR}:${PYTHONPATH:-}" python - "$SEEDVR2_DIR" <<'PY_VALIDATE'
+import importlib.util
+import pathlib
+import sys
+
+import torch
+import torchvision
+
+node_dir = pathlib.Path(sys.argv[1]).resolve()
+init_file = node_dir / "__init__.py"
+if not init_file.is_file():
+    raise FileNotFoundError(init_file)
+
+package_name = "seedvr2_videoupscaler"
+spec = importlib.util.spec_from_file_location(
+    package_name,
+    init_file,
+    submodule_search_locations=[str(node_dir)],
+)
+if spec is None or spec.loader is None:
+    raise RuntimeError("No se pudo crear el import spec de SeedVR2")
+module = importlib.util.module_from_spec(spec)
+sys.modules[package_name] = module
+spec.loader.exec_module(module)
+print(f"torch={torch.__version__}, torchvision={torchvision.__version__}, SeedVR2 import OK")
+PY_VALIDATE
+  )
+}
+
 disable_custom_node_if_present() {
   local src_dir="${CUSTOM_NODES_DIR}/${1}"
   if [ -d "$src_dir" ]; then
@@ -220,9 +350,20 @@ dedupe_comfyui_manager() {
   fi
 }
 
+dedupe_seedvr2() {
+  local candidate
+  for candidate in "ComfyUI-SeedVR2_VideoUpscaler" "comfyui-seedvr2-videoupscaler"; do
+    if [ "$candidate" != "$SEEDVR2_DIR_NAME" ] && [ -d "${CUSTOM_NODES_DIR}/${candidate}" ]; then
+      log "Desactivando instalación duplicada/antigua de SeedVR2: ${candidate}"
+      disable_custom_node_if_present "$candidate"
+    fi
+  done
+}
+
 install_custom_nodes() {
   log "Clonando nodos personalizados necesarios..."
   dedupe_comfyui_manager
+  dedupe_seedvr2
   if [ "$INSTALL_COMFYUI_MANAGER" = "1" ]; then
     clone_or_update_safe "https://github.com/Comfy-Org/ComfyUI-Manager.git" "ComfyUI-Manager"
     dedupe_comfyui_manager
@@ -235,9 +376,10 @@ install_custom_nodes() {
   clone_or_update_safe "https://github.com/lquesada/ComfyUI-Inpaint-CropAndStitch.git" "ComfyUI-Inpaint-CropAndStitch"
 
   if [ "$INSTALL_SEEDVR2" = "1" ]; then
-    clone_or_update_safe "https://github.com/ainvfx/ComfyUI-SeedVR2_VideoUpscaler.git" "ComfyUI-SeedVR2_VideoUpscaler"
+    log "Instalando SeedVR2 desde el repositorio oficial actual..."
+    clone_or_update "$SEEDVR2_REPO_URL" "$SEEDVR2_DIR_NAME"
   else
-    disable_custom_node_if_present "ComfyUI-SeedVR2_VideoUpscaler"
+    log "INSTALL_SEEDVR2=0: se omite SeedVR2 sin desactivar instalaciones existentes."
   fi
 
   local node_dirs=(
@@ -248,18 +390,35 @@ install_custom_nodes() {
     "${CUSTOM_NODES_DIR}/one-node-flux-2-klein"
     "${CUSTOM_NODES_DIR}/ComfyUI-Inpaint-CropAndStitch"
   )
-  if [ "$INSTALL_SEEDVR2" = "1" ]; then node_dirs+=("${CUSTOM_NODES_DIR}/ComfyUI-SeedVR2_VideoUpscaler"); fi
-
-  log "Instalando librerías de los nodos..."
+  log "Instalando librerías de los nodos opcionales..."
   for nd in "${node_dirs[@]}"; do
-    run_maybe_nonfatal "reqs $nd" install_node_requirements "$nd"
-    run_maybe_nonfatal "script $nd" run_node_install_script "$nd"
+    run_maybe_nonfatal "requirements de $nd" install_node_requirements "$nd"
+    run_maybe_nonfatal "instalador de $nd" run_node_install_script "$nd"
   done
+
+  if [ "$INSTALL_SEEDVR2" = "1" ]; then
+    log "Instalando dependencias obligatorias de SeedVR2..."
+    install_seedvr2_requirements
+    run_node_install_script "$SEEDVR2_DIR"
+  fi
+}
+
+download_workflow() {
+  local url="$1"
+  local output="$2"
+  local temp="${output}.tmp"
+
+  curl -sSfL --retry 5 --retry-all-errors -o "$temp" "$url"
+  mv -f "$temp" "$output"
 }
 
 download_workflows() {
   mkdir -p "$WORKFLOW_DIR"
-  curl -s -fL --retry 3 -o "$WORKFLOW_FILE_IDEOGRAM4" "$WORKFLOW_URL_IDEOGRAM4" || true
+  download_workflow "$WORKFLOW_URL_IDEOGRAM4" "$WORKFLOW_FILE_IDEOGRAM4" || true
+
+  if [ "$INSTALL_SEEDVR2" = "1" ]; then
+    download_workflow "$WORKFLOW_URL_SEEDVR2" "$WORKFLOW_FILE_SEEDVR2"
+  fi
 }
 
 add_hf_model() {
@@ -268,6 +427,11 @@ add_hf_model() {
 
 build_model_list() {
   HF_MODELS=()
+
+  if [ "$INSTALL_SEEDVR2" = "1" ] && [ "$DOWNLOAD_SEEDVR2_MODELS" = "1" ]; then
+    add_hf_model "numz/SeedVR2_comfyUI" "seedvr2_ema_3b_fp16.safetensors" "${MODELS_DIR}/SEEDVR2/seedvr2_ema_3b_fp16.safetensors"
+    add_hf_model "numz/SeedVR2_comfyUI" "ema_vae_fp16.safetensors" "${MODELS_DIR}/SEEDVR2/ema_vae_fp16.safetensors"
+  fi
   
   if [ "$DOWNLOAD_IDEOGRAM4" = "1" ]; then
     add_hf_model "Comfy-Org/Ideogram-4" "diffusion_models/ideogram4_fp8_scaled.safetensors" "${MODELS_DIR}/diffusion_models/ideogram4_fp8_scaled.safetensors"
@@ -406,8 +570,12 @@ write_comfyui_memory_launchers() {
   cat > "${WORKSPACE_DIR}/start_comfyui_light_ram.sh" <<EOF_LAUNCHER
 #!/bin/bash
 cd "${COMFYUI_DIR}"
-if [ -f /venv/main/bin/activate ]; then . /venv/main/bin/activate; fi
-exec python main.py --listen 0.0.0.0 --port \text{PORT:-8188} ${COMFYUI_MEMORY_ARGS} "\$@"
+if [ -f /venv/main/bin/activate ]; then
+  . /venv/main/bin/activate
+elif [ -f "${COMFYUI_DIR}/venv/bin/activate" ]; then
+  . "${COMFYUI_DIR}/venv/bin/activate"
+fi
+exec python main.py --listen 0.0.0.0 --port "\${PORT:-8188}" ${COMFYUI_MEMORY_ARGS} "\$@"
 EOF_LAUNCHER
   chmod +x "${WORKSPACE_DIR}/start_comfyui_light_ram.sh"
 }
