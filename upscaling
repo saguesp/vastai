@@ -7,42 +7,54 @@ COMFYUI_DIR="${COMFYUI_DIR:-${WORKSPACE_DIR}/ComfyUI}"
 MODELS_DIR="${MODELS_DIR:-${COMFYUI_DIR}/models}"
 WORKFLOW_DIR="${WORKFLOW_DIR:-${COMFYUI_DIR}/user/default/workflows}"
 CUSTOM_NODES_DIR="${CUSTOM_NODES_DIR:-${COMFYUI_DIR}/custom_nodes}"
+SEEDVR2_DIR="${CUSTOM_NODES_DIR}/ComfyUI-SeedVR2_VideoUpscaler"
 SCRIPT_LOG="${SCRIPT_LOG:-${WORKSPACE_DIR}/provisioning_script.log}"
-HF_SEMAPHORE_DIR="${WORKSPACE_DIR}/hf_download_sem_$$"
+SEEDVR2_IMPORT_LOG="${SEEDVR2_IMPORT_LOG:-${WORKSPACE_DIR}/seedvr2_import_test.log}"
 HF_FAILURE_REPORT="${HF_FAILURE_REPORT:-${WORKSPACE_DIR}/hf_download_failures.txt}"
+HF_STAGING_DIR="${HF_STAGING_DIR:-${WORKSPACE_DIR}/.hf_downloads}"
+HF_SEMAPHORE_DIR="${WORKSPACE_DIR}/hf_download_sem_$$"
 
-# Descargas simultáneas en paralelo.
-HF_MAX_PARALLEL="${HF_MAX_PARALLEL:-2}"
-HF_TOKEN="${HF_TOKEN:-${HUGGING_FACE_HUB_TOKEN:-}}"
+COMFYUI_REPO="${COMFYUI_REPO:-https://github.com/Comfy-Org/ComfyUI.git}"
+SEEDVR2_REPO="${SEEDVR2_REPO:-https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler.git}"
+WORKFLOW_URL="${WORKFLOW_URL:-https://raw.githubusercontent.com/numz/ComfyUI-SeedVR2_VideoUpscaler/main/example_workflows/SeedVR2_HD_video_upscale.json}"
+WORKFLOW_FILE="${WORKFLOW_FILE:-${WORKFLOW_DIR}/SeedVR2_HD_video_upscale.json}"
+
+# Token de Hugging Face de solo lectura. Se puede sobrescribir con HF_TOKEN.
+HF_TOKEN="${HF_TOKEN:-${HUGGING_FACE_HUB_TOKEN:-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}}"
 HUGGING_FACE_HUB_TOKEN="${HUGGING_FACE_HUB_TOKEN:-$HF_TOKEN}"
 HF_HOME="${HF_HOME:-${WORKSPACE_DIR}/.cache/huggingface}"
 HF_HUB_ENABLE_HF_TRANSFER="${HF_HUB_ENABLE_HF_TRANSFER:-1}"
 HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"
-HF_DOWNLOAD_RETRIES="${HF_DOWNLOAD_RETRIES:-2}"
-ALLOW_HF_DOWNLOAD_FAILURES="${ALLOW_HF_DOWNLOAD_FAILURES:-1}"
+HF_MAX_PARALLEL="${HF_MAX_PARALLEL:-2}"
+HF_DOWNLOAD_RETRIES="${HF_DOWNLOAD_RETRIES:-3}"
+ALLOW_HF_DOWNLOAD_FAILURES="${ALLOW_HF_DOWNLOAD_FAILURES:-0}"
 GIT_TERMINAL_PROMPT=0
 
-export HF_TOKEN HUGGING_FACE_HUB_TOKEN HF_HOME HF_HUB_ENABLE_HF_TRANSFER HF_XET_HIGH_PERFORMANCE GIT_TERMINAL_PROMPT
+export HF_TOKEN HUGGING_FACE_HUB_TOKEN HF_HOME HF_HUB_ENABLE_HF_TRANSFER
+export HF_XET_HIGH_PERFORMANCE GIT_TERMINAL_PROMPT
 
-# Configuración de instalaciones
 UPDATE_COMFYUI="${UPDATE_COMFYUI:-1}"
 INSTALL_COMFYUI_MANAGER="${INSTALL_COMFYUI_MANAGER:-1}"
-INSTALL_VHS="${INSTALL_VHS:-1}" # VideoHelperSuite es esencial para video
+INSTALL_VHS="${INSTALL_VHS:-1}"
 INSTALL_SEEDVR2="${INSTALL_SEEDVR2:-1}"
-
-# RTX 5090: 32GB VRAM, podemos usar FP16 sin problemas y argumentos de alta VRAM
 UPGRADE_TORCH_FOR_RTX50="${UPGRADE_TORCH_FOR_RTX50:-1}"
+
+# El workflow proporcionado usa el modelo 3B FP16 y el VAE FP16.
+DOWNLOAD_SEEDVR2_3B="${DOWNLOAD_SEEDVR2_3B:-1}"
+DOWNLOAD_SEEDVR2_VAE="${DOWNLOAD_SEEDVR2_VAE:-1}"
+DOWNLOAD_SEEDVR2_7B="${DOWNLOAD_SEEDVR2_7B:-0}"
+DOWNLOAD_SEEDVR2_7B_SHARP="${DOWNLOAD_SEEDVR2_7B_SHARP:-0}"
+
+# Los fallos del nodo principal deben detener el provisioning y mostrar el traceback.
+SKIP_OPTIONAL_NODE_ERRORS="${SKIP_OPTIONAL_NODE_ERRORS:-1}"
+REQUIRED_FREE_GB="${REQUIRED_FREE_GB:-15}"
+
 if [ -z "${COMFYUI_MEMORY_ARGS:-}" ]; then
-    # RTX 5090 tiene 32GB de VRAM, --highvram es ideal para cargar modelos FP16 de 7B (16.5GB) directamente en VRAM
     COMFYUI_MEMORY_ARGS="--highvram --fast --disable-auto-launch"
 fi
 CLI_ARGS="${CLI_ARGS:-$COMFYUI_MEMORY_ARGS}"
 PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 export COMFYUI_MEMORY_ARGS CLI_ARGS PYTORCH_CUDA_ALLOC_CONF
-
-SKIP_CUSTOM_NODE_ERRORS="${SKIP_CUSTOM_NODE_ERRORS:-1}"
-REQUIRED_FREE_GB="${REQUIRED_FREE_GB:-50}"
-HF_STAGING_DIR="${HF_STAGING_DIR:-${WORKSPACE_DIR}/.hf_downloads}"
 
 declare -a HF_MODELS=()
 ### End Configuration ###
@@ -60,197 +72,413 @@ script_cleanup() {
 script_error() {
     local exit_code=$?
     local line_number=$1
-    echo "[ERROR] El script falló en la línea ${line_number} con código de salida ${exit_code}" | tee -a "${MODEL_LOG:-/var/log/portal/comfyui.log}" || true
-    echo "[ERROR] Revisa también: ${SCRIPT_LOG} y ${HF_FAILURE_REPORT}" | tee -a "${MODEL_LOG:-/var/log/portal/comfyui.log}" || true
+    echo "[ERROR] El script fallo en la linea ${line_number} con codigo ${exit_code}." | tee -a "$SCRIPT_LOG" || true
+    echo "[ERROR] Revisa ${SCRIPT_LOG}, ${SEEDVR2_IMPORT_LOG} y ${HF_FAILURE_REPORT}." | tee -a "$SCRIPT_LOG" || true
 }
 
 trap script_cleanup EXIT
 trap 'script_error $LINENO' ERR
 
 fast_pip() {
-    if command -v uv &> /dev/null; then
+    if command -v uv >/dev/null 2>&1; then
         uv pip install --no-cache-dir "$@"
     else
         python -m pip install --no-cache-dir "$@"
     fi
 }
 
+pip_uninstall() {
+    if command -v uv >/dev/null 2>&1; then
+        uv pip uninstall "$@" || true
+    else
+        python -m pip uninstall -y "$@" || true
+    fi
+}
+
 main() {
     activate_python_env
     ensure_layout
+    : > "$SCRIPT_LOG"
     : > "$HF_FAILURE_REPORT"
-    
-    if [ -n "$HF_TOKEN" ]; then
-        log "HF_TOKEN disponible para descargas."
-    else
-        log "AVISO: HF_TOKEN vacío; asegúrate de tener aceptados los términos de los modelos gated si fueran necesarios."
-    fi
+    : > "$SEEDVR2_IMPORT_LOG"
 
+    install_system_deps
     update_comfyui
-    install_base_python_deps
     maybe_upgrade_torch_for_rtx50
+    install_comfyui_requirements
+    install_base_python_deps
+    verify_comfyui_v3_api
+    download_workflow
     install_custom_nodes
+    repair_torchao_diffusers_conflict
+    verify_seedvr2_import
+
     build_model_list
     check_workspace_free_space
     download_all_hf_models
-    write_comfyui_memory_launchers
-    
-    log "¡Provisioning completado! Entorno listo exclusivamente para SeedVR2 Video/Image Upscaler en RTX 5090."
+    verify_workflow_models
+    write_comfyui_memory_launcher
+    print_environment_summary
+
+    log "Provisioning completado. SeedVR2 y el workflow HD se han validado correctamente."
 }
 
 activate_python_env() {
     if [ -f /venv/main/bin/activate ]; then
+        # shellcheck disable=SC1091
         . /venv/main/bin/activate
     elif [ -f "${COMFYUI_DIR}/venv/bin/activate" ]; then
+        # shellcheck disable=SC1091
         . "${COMFYUI_DIR}/venv/bin/activate"
+    elif [ -f "${COMFYUI_DIR}/.venv/bin/activate" ]; then
+        # shellcheck disable=SC1091
+        . "${COMFYUI_DIR}/.venv/bin/activate"
     fi
-}
-
-update_comfyui() {
-    if [ "$UPDATE_COMFYUI" != "1" ] || [ ! -d "${COMFYUI_DIR}/.git" ]; then
-        return 0
-    fi
-    log "Actualizando ComfyUI core..."
-    set +e
-    git -C "$COMFYUI_DIR" pull --ff-only
-    local status=$?
-    set -e
-    if [ $status -ne 0 ]; then
-        log "ComfyUI está en detached HEAD o no puede hacer pull limpio; usando fetch + reset seguro."
-        git -C "$COMFYUI_DIR" fetch --depth 1 origin
-        local remote_head
-        remote_head=$(git -C "$COMFYUI_DIR" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || true)
-        if [ -n "$remote_head" ]; then
-            git -C "$COMFYUI_DIR" reset --hard "$remote_head"
-        else
-            git -C "$COMFYUI_DIR" reset --hard FETCH_HEAD
-        fi
-    fi
-    if [ -f "${COMFYUI_DIR}/requirements.txt" ]; then
-        fast_pip -r "${COMFYUI_DIR}/requirements.txt"
-    fi
-}
-
-check_workspace_free_space() {
-    if [ "${REQUIRED_FREE_GB}" = "0" ]; then return 0; fi
-    local free_gb
-    free_gb=$(df -BG "$WORKSPACE_DIR" | awk 'NR==2 {gsub(/G/, "", $4); print $4}')
-    free_gb="${free_gb:-0}"
-    if [ "$free_gb" -lt "$REQUIRED_FREE_GB" ]; then
-        log "ERROR: espacio libre insuficiente en ${WORKSPACE_DIR}: ${free_gb}GB disponibles, ${REQUIRED_FREE_GB}GB requeridos."
-        return 1
-    fi
-    log "Espacio libre OK en ${WORKSPACE_DIR}: ${free_gb}GB disponibles."
-}
-
-maybe_upgrade_torch_for_rtx50() {
-    if [ "$UPGRADE_TORCH_FOR_RTX50" != "1" ]; then return 0; fi
-    log "Actualizando PyTorch para compatibilidad RTX 5090 (CUDA 12.8+)..."
-    fast_pip --upgrade --index-url https://download.pytorch.org/whl/cu128 torch torchvision torchaudio
 }
 
 ensure_layout() {
     mkdir -p "$WORKSPACE_DIR" "$COMFYUI_DIR" "$CUSTOM_NODES_DIR" "$WORKFLOW_DIR" \
-        "$MODELS_DIR/SEEDVR2" "$MODELS_DIR/vae" "$HF_SEMAPHORE_DIR" "$HF_HOME" "$HF_STAGING_DIR"
+        "$MODELS_DIR/SEEDVR2" "$HF_SEMAPHORE_DIR" "$HF_HOME" "$HF_STAGING_DIR"
+}
+
+install_system_deps() {
+    if ! command -v apt-get >/dev/null 2>&1 || [ "$(id -u)" -ne 0 ]; then
+        log "AVISO: no se puede usar apt-get como root. Verifica manualmente que ffmpeg y libGL esten instalados."
+        return 0
+    fi
+
+    log "Instalando dependencias del sistema para video y OpenCV..."
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y --no-install-recommends \
+        git curl ca-certificates ffmpeg libgl1 libglib2.0-0 libsm6 libxext6
+    rm -rf /var/lib/apt/lists/*
+}
+
+update_comfyui() {
+    if [ "$UPDATE_COMFYUI" != "1" ]; then
+        log "UPDATE_COMFYUI=0; se validara la API V3 sin actualizar el core."
+        return 0
+    fi
+
+    log "Actualizando ComfyUI desde el repositorio oficial..."
+    if [ -d "${COMFYUI_DIR}/.git" ]; then
+        git -C "$COMFYUI_DIR" fetch --depth 1 "$COMFYUI_REPO" master
+        git -C "$COMFYUI_DIR" reset --hard FETCH_HEAD
+        return 0
+    fi
+
+    # Algunas imagenes de Vast incluyen ComfyUI sin .git. Superponemos el core
+    # oficial sin borrar models, custom_nodes, input, output ni user.
+    local temp_dir
+    temp_dir=$(mktemp -d "${WORKSPACE_DIR}/comfyui_core.XXXXXX")
+    git clone --depth 1 --branch master "$COMFYUI_REPO" "${temp_dir}/ComfyUI"
+    cp -a "${temp_dir}/ComfyUI/." "$COMFYUI_DIR/"
+    rm -rf "$temp_dir"
+}
+
+install_comfyui_requirements() {
+    if [ -f "${COMFYUI_DIR}/requirements.txt" ]; then
+        log "Instalando requisitos del core de ComfyUI..."
+        local filtered="${WORKSPACE_DIR}/comfyui_requirements_without_torch.txt"
+        grep -Ev '^[[:space:]]*(torch|torchvision|torchaudio)([[:space:]<>=!~].*)?$' \
+            "${COMFYUI_DIR}/requirements.txt" > "$filtered"
+        fast_pip -r "$filtered"
+        rm -f "$filtered"
+    fi
+}
+
+maybe_upgrade_torch_for_rtx50() {
+    if [ "$UPGRADE_TORCH_FOR_RTX50" != "1" ]; then
+        return 0
+    fi
+
+    log "Instalando PyTorch/torchvision/torchaudio compatibles entre si para CUDA 12.8..."
+    fast_pip --upgrade --index-url https://download.pytorch.org/whl/cu128 \
+        torch torchvision torchaudio
 }
 
 install_base_python_deps() {
-    log "Instalando dependencias críticas de Python..."
-    if command -v uv &> /dev/null; then
+    log "Instalando dependencias requeridas por SeedVR2..."
+    if command -v uv >/dev/null 2>&1; then
         uv pip install --no-cache-dir --upgrade pip setuptools wheel
     else
         python -m pip install --no-cache-dir --upgrade pip setuptools wheel
     fi
+
     fast_pip --upgrade \
-        huggingface_hub hf_transfer hf-xet safetensors \
-        omegaconf diffusers peft rotary_embedding_torch opencv-python gguf
+        huggingface_hub hf_transfer hf-xet safetensors numpy tqdm psutil einops \
+        'omegaconf>=2.3.0' 'diffusers>=0.33.1' 'peft>=0.17.0' \
+        'rotary_embedding_torch>=0.5.3' opencv-python gguf matplotlib transformers accelerate
 }
 
-run_maybe_nonfatal() {
-    local description="$1"
+verify_comfyui_v3_api() {
+    log "Comprobando la API V3 de ComfyUI requerida por SeedVR2..."
+    if ! (
+        cd "$COMFYUI_DIR"
+        python - <<'PY'
+from comfy_api.latest import ComfyExtension, io
+print("OK: comfy_api.latest disponible")
+PY
+    ); then
+        log "ERROR: este ComfyUI no contiene comfy_api.latest. SeedVR2 actual no puede importarse con este core."
+        return 1
+    fi
+}
+
+download_workflow() {
+    log "Descargando el workflow SeedVR2_HD_video_upscale.json..."
+    curl -fL --retry 4 --retry-delay 2 -o "$WORKFLOW_FILE" "$WORKFLOW_URL"
+
+    WORKFLOW_FILE="$WORKFLOW_FILE" python - <<'PY'
+import json
+import os
+from pathlib import Path
+
+path = Path(os.environ["WORKFLOW_FILE"])
+with path.open("r", encoding="utf-8") as handle:
+    workflow = json.load(handle)
+required = {
+    "SeedVR2TorchCompileSettings",
+    "SeedVR2LoadVAEModel",
+    "SeedVR2LoadDiTModel",
+    "SeedVR2VideoUpscaler",
+    "LoadVideo",
+    "GetVideoComponents",
+    "CreateVideo",
+    "SaveVideo",
+}
+found = {node.get("type") for node in workflow.get("nodes", [])}
+missing = sorted(required - found)
+if missing:
+    raise SystemExit(f"Workflow incompleto; faltan nodos: {missing}")
+print(f"OK: workflow validado en {path}")
+PY
+}
+
+run_optional() {
+    local description=$1
     shift
-    if "$@"; then return 0; fi
-    local status=$?
-    log "AVISO: fallo en ${description} (exit ${status})."
-    if [ "$SKIP_CUSTOM_NODE_ERRORS" = "1" ]; then
-        log "Continuando porque SKIP_CUSTOM_NODE_ERRORS=1."
+    local status
+
+    set +e
+    "$@"
+    status=$?
+    set -e
+    if [ "$status" -eq 0 ]; then
+        return 0
+    fi
+
+    log "AVISO: fallo opcional en ${description} (exit ${status})."
+    if [ "$SKIP_OPTIONAL_NODE_ERRORS" = "1" ]; then
         return 0
     fi
     return "$status"
 }
 
 clone_or_update() {
-    local repo_url="$1"
-    local dir_name="$2"
+    local repo_url=$1
+    local dir_name=$2
     local target_dir="${CUSTOM_NODES_DIR}/${dir_name}"
-    if ! git ls-remote --exit-code "$repo_url" HEAD >/dev/null 2>&1; then
-        log "AVISO: repo no accesible, se omite ${dir_name}: ${repo_url}"
-        return 1
-    fi
+
     if [ -e "$target_dir" ] && [ ! -d "${target_dir}/.git" ]; then
-        log "AVISO: ${target_dir} existe pero no es un repo git; se mueve a custom_nodes_disabled."
         mkdir -p "${COMFYUI_DIR}/custom_nodes_disabled"
         mv "$target_dir" "${COMFYUI_DIR}/custom_nodes_disabled/${dir_name}_nongit_$(date +%Y%m%d_%H%M%S)"
     fi
+
     if [ -d "${target_dir}/.git" ]; then
+        git -C "$target_dir" remote set-url origin "$repo_url"
         git -C "$target_dir" fetch --depth 1 origin
-        local remote_head
-        remote_head=$(git -C "$target_dir" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || true)
-        if [ -n "$remote_head" ]; then
-            git -C "$target_dir" reset --hard "$remote_head"
-        else
-            git -C "$target_dir" reset --hard FETCH_HEAD
-        fi
+        git -C "$target_dir" reset --hard FETCH_HEAD
     else
         git clone --depth 1 "$repo_url" "$target_dir"
     fi
 }
 
-clone_or_update_safe() {
-    run_maybe_nonfatal "clone/update $2" clone_or_update "$1" "$2"
+disable_duplicate_seedvr2_nodes() {
+    local candidate base lower
+    mkdir -p "${COMFYUI_DIR}/custom_nodes_disabled"
+
+    for candidate in "${CUSTOM_NODES_DIR}"/*; do
+        [ -e "$candidate" ] || continue
+        [ "$candidate" = "$SEEDVR2_DIR" ] && continue
+        base=$(basename "$candidate")
+        lower=$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')
+        case "$lower" in
+            *seedvr2*video*upscal*|seedvr2_videoupscaler|comfyui-seedvr2*)
+                log "Desactivando instalacion duplicada de SeedVR2: ${base}"
+                mv "$candidate" "${COMFYUI_DIR}/custom_nodes_disabled/${base}_duplicate_$(date +%Y%m%d_%H%M%S)"
+                ;;
+        esac
+    done
 }
 
-install_node_requirements() {
-    if [ -f "${1}/requirements.txt" ]; then
-        fast_pip -r "${1}/requirements.txt"
+install_regular_node_requirements() {
+    local node_dir=$1
+    if [ -f "${node_dir}/requirements.txt" ]; then
+        fast_pip -r "${node_dir}/requirements.txt"
+    fi
+    if [ -f "${node_dir}/install.py" ]; then
+        python "${node_dir}/install.py"
+    elif [ -f "${node_dir}/install.sh" ]; then
+        bash "${node_dir}/install.sh"
     fi
 }
 
-run_node_install_script() {
-    if [ -f "${1}/install.py" ]; then
-        python "${1}/install.py"
-    elif [ -f "${1}/install.sh" ]; then
-        bash "${1}/install.sh"
+install_seedvr2_requirements() {
+    local requirements="${SEEDVR2_DIR}/requirements.txt"
+    local filtered="${WORKSPACE_DIR}/seedvr2_requirements_without_torch.txt"
+
+    if [ ! -f "$requirements" ]; then
+        log "ERROR: no existe ${requirements}."
+        return 1
     fi
+
+    # Torch y torchvision se instalan juntos desde el indice cu128. Evitamos que
+    # una segunda resolucion de pip cambie solo uno de ellos y rompa los binarios.
+    grep -Ev '^[[:space:]]*(torch|torchvision)([[:space:]<>=!~].*)?$' "$requirements" > "$filtered"
+    fast_pip -r "$filtered"
+    rm -f "$filtered"
 }
 
 install_custom_nodes() {
-    log "Clonando nodos personalizados para SeedVR2 Upscaler..."
-    
+    log "Instalando nodos personalizados..."
+    disable_duplicate_seedvr2_nodes
+
     if [ "$INSTALL_COMFYUI_MANAGER" = "1" ]; then
-        clone_or_update_safe "https://github.com/Comfy-Org/ComfyUI-Manager.git" "ComfyUI-Manager"
-    fi
-    
-    if [ "$INSTALL_VHS" = "1" ]; then
-        clone_or_update_safe "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git" "ComfyUI-VideoHelperSuite"
-    fi
-    
-    if [ "$INSTALL_SEEDVR2" = "1" ]; then
-        clone_or_update_safe "https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler.git" "ComfyUI-SeedVR2_VideoUpscaler"
+        run_optional "ComfyUI-Manager" clone_or_update \
+            "https://github.com/Comfy-Org/ComfyUI-Manager.git" "ComfyUI-Manager"
+        if [ -d "${CUSTOM_NODES_DIR}/ComfyUI-Manager" ]; then
+            run_optional "dependencias de ComfyUI-Manager" install_regular_node_requirements \
+                "${CUSTOM_NODES_DIR}/ComfyUI-Manager"
+        fi
     fi
 
-    local node_dirs=(
-        "${CUSTOM_NODES_DIR}/ComfyUI-Manager"
-        "${CUSTOM_NODES_DIR}/ComfyUI-VideoHelperSuite"
-        "${CUSTOM_NODES_DIR}/ComfyUI-SeedVR2_VideoUpscaler"
-    )
-    
-    log "Instalando librerías de los nodos presentes..."
-    for nd in "${node_dirs[@]}"; do
-        [ -d "$nd" ] || continue
-        run_maybe_nonfatal "reqs $nd" install_node_requirements "$nd"
-        run_maybe_nonfatal "script $nd" run_node_install_script "$nd"
-    done
+    if [ "$INSTALL_VHS" = "1" ]; then
+        run_optional "ComfyUI-VideoHelperSuite" clone_or_update \
+            "https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git" "ComfyUI-VideoHelperSuite"
+        if [ -d "${CUSTOM_NODES_DIR}/ComfyUI-VideoHelperSuite" ]; then
+            run_optional "dependencias de VideoHelperSuite" install_regular_node_requirements \
+                "${CUSTOM_NODES_DIR}/ComfyUI-VideoHelperSuite"
+        fi
+    fi
+
+    if [ "$INSTALL_SEEDVR2" != "1" ]; then
+        log "ERROR: INSTALL_SEEDVR2 debe ser 1 para ejecutar este workflow."
+        return 1
+    fi
+
+    # SeedVR2 es obligatorio: cualquier fallo debe detener el provisioning.
+    clone_or_update "$SEEDVR2_REPO" "ComfyUI-SeedVR2_VideoUpscaler"
+    install_seedvr2_requirements
+}
+
+repair_torchao_diffusers_conflict() {
+    local test_log="${WORKSPACE_DIR}/diffusers_import_test.log"
+
+    set +e
+    python - <<'PY' >"$test_log" 2>&1
+from diffusers.models.autoencoders.vae import DecoderOutput, DiagonalGaussianDistribution
+print("OK: diffusers VAE import")
+PY
+    local status=$?
+    set -e
+
+    if [ "$status" -eq 0 ]; then
+        return 0
+    fi
+
+    if grep -qiE 'torchao|uint4_layout|TorchAoHfQuantizer' "$test_log"; then
+        log "Detectado conflicto diffusers/torchao. Eliminando torchao incompatible; SeedVR2 no lo necesita."
+        pip_uninstall torchao
+
+        set +e
+        python - <<'PY' >>"$test_log" 2>&1
+from diffusers.models.autoencoders.vae import DecoderOutput, DiagonalGaussianDistribution
+print("OK: diffusers VAE import despues de retirar torchao")
+PY
+        status=$?
+        set -e
+        if [ "$status" -eq 0 ]; then
+            return 0
+        fi
+        log "ERROR: retirar torchao no resolvio la importacion de diffusers."
+        tail -n 40 "$test_log" | while IFS= read -r line; do log "  $line"; done
+        return "$status"
+    fi
+
+    log "ERROR: diffusers no puede importar su VAE. Ultimas lineas:"
+    tail -n 40 "$test_log" | while IFS= read -r line; do log "  $line"; done
+    return 1
+}
+
+run_seedvr2_import_probe() {
+    COMFYUI_DIR="$COMFYUI_DIR" SEEDVR2_DIR="$SEEDVR2_DIR" python - <<'PY'
+import importlib.util
+import os
+import sys
+from pathlib import Path
+
+comfy_dir = Path(os.environ["COMFYUI_DIR"])
+node_dir = Path(os.environ["SEEDVR2_DIR"])
+sys.path.insert(0, str(comfy_dir))
+
+from comfy_api.latest import ComfyExtension, io  # noqa: F401
+
+module_name = "seedvr2_videoupscaler_provision_probe"
+spec = importlib.util.spec_from_file_location(
+    module_name,
+    node_dir / "__init__.py",
+    submodule_search_locations=[str(node_dir)],
+)
+if spec is None or spec.loader is None:
+    raise RuntimeError("No se pudo crear el spec de importacion de SeedVR2")
+module = importlib.util.module_from_spec(spec)
+sys.modules[module_name] = module
+spec.loader.exec_module(module)
+
+if not hasattr(module, "comfy_entrypoint"):
+    raise RuntimeError("SeedVR2 se importo, pero no expone comfy_entrypoint")
+print("OK: SeedVR2 importado y comfy_entrypoint disponible")
+PY
+}
+
+verify_seedvr2_import() {
+    log "Ejecutando prueba real de importacion de SeedVR2..."
+    set +e
+    (
+        cd "$COMFYUI_DIR"
+        run_seedvr2_import_probe
+    ) >"$SEEDVR2_IMPORT_LOG" 2>&1
+    local status=$?
+    set -e
+
+    if [ "$status" -eq 0 ]; then
+        log "OK: el nodo SeedVR2 se importa correctamente."
+        return 0
+    fi
+
+    # Segunda oportunidad para el fallo conocido de torchao que puede aparecer
+    # solo durante la importacion completa del nodo.
+    if grep -qiE 'torchao|uint4_layout|TorchAoHfQuantizer' "$SEEDVR2_IMPORT_LOG"; then
+        log "La prueba completa detecto torchao incompatible. Reparando y reintentando..."
+        pip_uninstall torchao
+        set +e
+        (
+            cd "$COMFYUI_DIR"
+            run_seedvr2_import_probe
+        ) >>"$SEEDVR2_IMPORT_LOG" 2>&1
+        status=$?
+        set -e
+        if [ "$status" -eq 0 ]; then
+            log "OK: SeedVR2 importa correctamente despues de reparar torchao."
+            return 0
+        fi
+    fi
+
+    log "ERROR: SeedVR2 sigue mostrando Import Failed. Traceback:"
+    tail -n 100 "$SEEDVR2_IMPORT_LOG" | while IFS= read -r line; do log "  $line"; done
+    return 1
 }
 
 add_hf_model() {
@@ -259,32 +487,62 @@ add_hf_model() {
 
 build_model_list() {
     HF_MODELS=()
-    log "Configurando descarga de modelos FP16 (óptimos para RTX 5090 con 32GB VRAM)..."
-    
-    # Modelos principales SeedVR2 FP16 (máxima calidad, ~16.5GB cada uno)
-    add_hf_model "numz/SeedVR2_comfyUI" "seedvr2_ema_7b_fp16.safetensors" "${MODELS_DIR}/SEEDVR2/seedvr2_ema_7b_fp16.safetensors"
-    add_hf_model "numz/SeedVR2_comfyUI" "seedvr2_ema_7b_sharp_fp16.safetensors" "${MODELS_DIR}/SEEDVR2/seedvr2_ema_7b_sharp_fp16.safetensors"
-    
-    # Modelo 3B FP16 como alternativa más ligera si se necesita velocidad extrema
-    add_hf_model "numz/SeedVR2_comfyUI" "seedvr2_ema_3b_fp16.safetensors" "${MODELS_DIR}/SEEDVR2/seedvr2_ema_3b_fp16.safetensors"
-    
-    # VAE oficial en FP16
-    add_hf_model "numz/SeedVR2_comfyUI" "ema_vae_fp16.safetensors" "${MODELS_DIR}/vae/ema_vae_fp16.safetensors"
+
+    if [ "$DOWNLOAD_SEEDVR2_3B" = "1" ]; then
+        add_hf_model "numz/SeedVR2_comfyUI" \
+            "seedvr2_ema_3b_fp16.safetensors" \
+            "${MODELS_DIR}/SEEDVR2/seedvr2_ema_3b_fp16.safetensors"
+    fi
+
+    if [ "$DOWNLOAD_SEEDVR2_VAE" = "1" ]; then
+        # SeedVR2 busca tanto DiT como VAE dentro de models/SEEDVR2.
+        add_hf_model "numz/SeedVR2_comfyUI" \
+            "ema_vae_fp16.safetensors" \
+            "${MODELS_DIR}/SEEDVR2/ema_vae_fp16.safetensors"
+    fi
+
+    if [ "$DOWNLOAD_SEEDVR2_7B" = "1" ]; then
+        add_hf_model "numz/SeedVR2_comfyUI" \
+            "seedvr2_ema_7b_fp16.safetensors" \
+            "${MODELS_DIR}/SEEDVR2/seedvr2_ema_7b_fp16.safetensors"
+    fi
+
+    if [ "$DOWNLOAD_SEEDVR2_7B_SHARP" = "1" ]; then
+        add_hf_model "numz/SeedVR2_comfyUI" \
+            "seedvr2_ema_7b_sharp_fp16.safetensors" \
+            "${MODELS_DIR}/SEEDVR2/seedvr2_ema_7b_sharp_fp16.safetensors"
+    fi
+}
+
+check_workspace_free_space() {
+    if [ "$REQUIRED_FREE_GB" = "0" ]; then
+        return 0
+    fi
+
+    local free_gb
+    free_gb=$(df -BG "$WORKSPACE_DIR" | awk 'NR==2 {gsub(/G/, "", $4); print $4}')
+    free_gb="${free_gb:-0}"
+    if [ "$free_gb" -lt "$REQUIRED_FREE_GB" ]; then
+        log "ERROR: ${free_gb}GB libres; se requieren al menos ${REQUIRED_FREE_GB}GB."
+        return 1
+    fi
+    log "Espacio libre disponible: ${free_gb}GB."
 }
 
 download_all_hf_models() {
-    if [ "${#HF_MODELS[@]}" -eq 0 ]; then return 0; fi
-    mkdir -p "$HF_STAGING_DIR"
-    
-    if [ -n "$HF_TOKEN" ]; then
-        hf auth login --token "$HF_TOKEN" --add-to-git-credential false >/dev/null 2>&1 || \
-        log "AVISO: hf auth login no pudo validar credenciales; se seguirá pasando --token en cada descarga."
+    if [ "${#HF_MODELS[@]}" -eq 0 ]; then
+        return 0
     fi
-    
-    log "Descargando ${#HF_MODELS[@]} archivos con paralelismo activo (Máx: ${HF_MAX_PARALLEL})..."
+
+    if ! command -v hf >/dev/null 2>&1; then
+        log "ERROR: no se encontro el comando hf despues de instalar huggingface_hub."
+        return 1
+    fi
+
+    log "Descargando ${#HF_MODELS[@]} modelos de Hugging Face con ${HF_MAX_PARALLEL} descargas paralelas..."
     local pids=()
     local model repo file_path output_path
-    
+
     for model in "${HF_MODELS[@]}"; do
         repo="${model%%|*}"
         file_path="${model#*|}"
@@ -293,14 +551,17 @@ download_all_hf_models() {
         download_hf_file "$repo" "$file_path" "$output_path" &
         pids+=("$!")
     done
-    
+
     local failed=0
+    local pid
     for pid in "${pids[@]}"; do
-        if ! wait "$pid"; then failed=1; fi
+        if ! wait "$pid"; then
+            failed=1
+        fi
     done
-    
+
     if [ "$failed" -ne 0 ]; then
-        log "AVISO: una o más descargas de Hugging Face fallaron. Reporte: ${HF_FAILURE_REPORT}"
+        log "Una o mas descargas fallaron. Revisa ${HF_FAILURE_REPORT}."
         if [ "$ALLOW_HF_DOWNLOAD_FAILURES" = "1" ]; then
             log "Continuando porque ALLOW_HF_DOWNLOAD_FAILURES=1."
             return 0
@@ -310,53 +571,51 @@ download_all_hf_models() {
 }
 
 download_hf_file() {
-    local repo="$1"
-    local file_path="$2"
-    local output_path="$3"
+    local repo=$1
+    local file_path=$2
+    local output_path=$3
     local lockfile="${output_path}.lock"
-    local slot
-    local temp_dir
-    local attempt
-    local cmd_log
-    local status
-    
+    local slot temp_dir attempt cmd_log status
+
     slot=$(acquire_slot)
     mkdir -p "$(dirname "$output_path")"
-    
+
     while ! mkdir "$lockfile" 2>/dev/null; do
         sleep 1
     done
-    
+
     if [ -s "$output_path" ]; then
         rmdir "$lockfile" || true
         release_slot "$slot"
+        log "Ya existe: ${output_path}"
         return 0
     fi
-    
+
     local hf_token_args=()
-    if [ -n "$HF_TOKEN" ]; then hf_token_args=(--token "$HF_TOKEN"); fi
-    
+    if [ -n "$HF_TOKEN" ]; then
+        hf_token_args=(--token "$HF_TOKEN")
+    fi
+
     attempt=1
     while [ "$attempt" -le "$HF_DOWNLOAD_RETRIES" ]; do
         temp_dir=$(mktemp -d "${HF_STAGING_DIR}/download.XXXXXX")
         cmd_log="${output_path}.download_attempt_${attempt}.log"
-        
+
+        set +e
         if [ "$attempt" -eq 1 ]; then
-            log "Descargando vía hf_transfer/xet: ${repo}/${file_path}"
-            set +e
-            HF_HUB_ENABLE_HF_TRANSFER="$HF_HUB_ENABLE_HF_TRANSFER" HF_XET_HIGH_PERFORMANCE="$HF_XET_HIGH_PERFORMANCE" \
-                hf download "$repo" "$file_path" --repo-type model --local-dir "$temp_dir" "${hf_token_args[@]}" >"$cmd_log" 2>&1
+            HF_HUB_ENABLE_HF_TRANSFER="$HF_HUB_ENABLE_HF_TRANSFER" \
+            HF_XET_HIGH_PERFORMANCE="$HF_XET_HIGH_PERFORMANCE" \
+                hf download "$repo" "$file_path" --repo-type model --local-dir "$temp_dir" \
+                "${hf_token_args[@]}" >"$cmd_log" 2>&1
             status=$?
-            set -e
         else
-            log "Reintentando descarga estándar sin hf_transfer/xet: ${repo}/${file_path} (intento ${attempt}/${HF_DOWNLOAD_RETRIES})"
-            set +e
             HF_HUB_ENABLE_HF_TRANSFER=0 HF_XET_HIGH_PERFORMANCE=0 \
-                hf download "$repo" "$file_path" --repo-type model --local-dir "$temp_dir" "${hf_token_args[@]}" >"$cmd_log" 2>&1
+                hf download "$repo" "$file_path" --repo-type model --local-dir "$temp_dir" \
+                "${hf_token_args[@]}" >"$cmd_log" 2>&1
             status=$?
-            set -e
         fi
-        
+        set -e
+
         if [ "$status" -eq 0 ] && [ -f "${temp_dir}/${file_path}" ]; then
             mv -f "${temp_dir}/${file_path}" "$output_path"
             rm -rf "$temp_dir"
@@ -365,7 +624,7 @@ download_hf_file() {
             log "OK: ${output_path}"
             return 0
         fi
-        
+
         if [ "$status" -eq 0 ] && [ -f "${temp_dir}/$(basename "$file_path")" ]; then
             mv -f "${temp_dir}/$(basename "$file_path")" "$output_path"
             rm -rf "$temp_dir"
@@ -374,20 +633,21 @@ download_hf_file() {
             log "OK: ${output_path}"
             return 0
         fi
-        
-        log "AVISO: fallo descargando ${repo}/${file_path} (exit ${status}). Últimas líneas de ${cmd_log}:"
-        tail -n 25 "$cmd_log" 2>/dev/null | sed -E 's/hf_[A-Za-z0-9_]+/hf_***REDACTED***/g' | while IFS= read -r line; do log "  $line"; done
+
+        log "Fallo descargando ${repo}/${file_path}; intento ${attempt}/${HF_DOWNLOAD_RETRIES}."
+        tail -n 20 "$cmd_log" 2>/dev/null \
+            | sed -E 's/hf_[A-Za-z0-9_]+/hf_***REDACTED***/g' \
+            | while IFS= read -r line; do log "  $line"; done
         rm -rf "$temp_dir"
         attempt=$((attempt + 1))
         sleep 2
     done
-    
+
     {
         echo "FAILED ${repo}/${file_path} -> ${output_path}"
-        echo "  Posibles causas: token sin acceso, términos no aceptados, ruta inexistente, rate-limit, o incompatibilidad hf_transfer/xet."
-        echo "  Último log: ${cmd_log}"
-    } >> "$HF_FAILURE_REPORT" 2>/dev/null || true
-    
+        echo "Ultimo log: ${cmd_log}"
+    } >> "$HF_FAILURE_REPORT"
+
     rmdir "$lockfile" || true
     release_slot "$slot"
     return 1
@@ -413,15 +673,69 @@ release_slot() {
     rmdir "$1" 2>/dev/null || rm -rf "$1"
 }
 
-write_comfyui_memory_launchers() {
+verify_workflow_models() {
+    local missing=0
+    local required=(
+        "${MODELS_DIR}/SEEDVR2/seedvr2_ema_3b_fp16.safetensors"
+        "${MODELS_DIR}/SEEDVR2/ema_vae_fp16.safetensors"
+    )
+    local file
+
+    for file in "${required[@]}"; do
+        if [ ! -s "$file" ]; then
+            log "ERROR: falta el modelo requerido por el workflow: ${file}"
+            missing=1
+        fi
+    done
+
+    if [ "$missing" -ne 0 ] && [ "$ALLOW_HF_DOWNLOAD_FAILURES" != "1" ]; then
+        return 1
+    fi
+}
+
+write_comfyui_memory_launcher() {
     cat > "${WORKSPACE_DIR}/start_comfyui_seedvr2.sh" <<EOF_LAUNCHER
 #!/bin/bash
+set -e
 cd "${COMFYUI_DIR}"
-if [ -f /venv/main/bin/activate ]; then . /venv/main/bin/activate; fi
-# RTX 5090: --highvram permite cargar los modelos FP16 de 16.5GB directamente en VRAM para máxima velocidad y calidad
-exec python main.py --listen 0.0.0.0 --port \${PORT:-8188} \${COMFYUI_MEMORY_ARGS} "\$@"
+if [ -f /venv/main/bin/activate ]; then
+    . /venv/main/bin/activate
+elif [ -f "${COMFYUI_DIR}/venv/bin/activate" ]; then
+    . "${COMFYUI_DIR}/venv/bin/activate"
+elif [ -f "${COMFYUI_DIR}/.venv/bin/activate" ]; then
+    . "${COMFYUI_DIR}/.venv/bin/activate"
+fi
+export PYTORCH_CUDA_ALLOC_CONF="\${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+COMFYUI_MEMORY_ARGS="\${COMFYUI_MEMORY_ARGS:---highvram --fast --disable-auto-launch}"
+exec python main.py --listen 0.0.0.0 --port "\${PORT:-8188}" \${COMFYUI_MEMORY_ARGS} "\$@"
 EOF_LAUNCHER
     chmod +x "${WORKSPACE_DIR}/start_comfyui_seedvr2.sh"
+}
+
+print_environment_summary() {
+    log "Resumen de versiones:"
+    python - <<'PY' | while IFS= read -r line; do log "  $line"; done
+import importlib.metadata as metadata
+import sys
+
+print(f"Python: {sys.version.split()[0]}")
+for package in ("torch", "torchvision", "diffusers", "peft", "transformers", "huggingface-hub"):
+    try:
+        print(f"{package}: {metadata.version(package)}")
+    except metadata.PackageNotFoundError:
+        print(f"{package}: NO INSTALADO")
+try:
+    import torch
+    print(f"CUDA de PyTorch: {torch.version.cuda}")
+    print(f"CUDA disponible: {torch.cuda.is_available()}")
+    if torch.cuda.is_available():
+        print(f"GPU: {torch.cuda.get_device_name(0)}")
+except Exception as exc:
+    print(f"No se pudo consultar PyTorch: {exc}")
+PY
+    log "Workflow: ${WORKFLOW_FILE}"
+    log "Modelos: ${MODELS_DIR}/SEEDVR2"
+    log "Launcher: ${WORKSPACE_DIR}/start_comfyui_seedvr2.sh"
 }
 
 main "$@"
