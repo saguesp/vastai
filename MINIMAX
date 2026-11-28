@@ -15,6 +15,8 @@
 #    INSTALL_SAGEATTN  1 = compilar SageAttention 2 (~10-15 min)  (por defecto: 0)
 #    UPDATE_COMFYUI    1 = actualizar ComfyUI a la última versión (por defecto: 1)
 #    CIVITAI_VERSION_ID  forzar una versión concreta del VAE HDR
+#    DIT_PRECISION     int8 | bf16   modelo de difusión (bf16 = máxima calidad, 40 GB) (por defecto: int8)
+#    TE_VARIANT        int8 | nvfp4  text encoder Qwen3-VL 32B (nvfp4 = 15.7 GB, más rápido en RTX 50xx) (por defecto: int8)
 # =============================================================================
 set -uo pipefail
 
@@ -24,6 +26,8 @@ COMFYUI_DIR=${COMFYUI_DIR:-${WORKSPACE}/ComfyUI}
 MODELS_DIR="${COMFYUI_DIR}/models"
 
 MODEL_VARIANT=${MODEL_VARIANT:-safetensors}
+DIT_PRECISION=${DIT_PRECISION:-int8}
+TE_VARIANT=${TE_VARIANT:-int8}
 GGUF_QUANT=${GGUF_QUANT:-Q3_K_M}
 SKIP_ENHANCER=${SKIP_ENHANCER:-0}
 INSTALL_SAGEATTN=${INSTALL_SAGEATTN:-0}
@@ -49,7 +53,7 @@ NODES=(
 APT_PACKAGES=(aria2)
 PIP_PACKAGES=(gguf huggingface_hub transformers safetensors av)
 
-FAILED=()
+FAIL_FILE=$(mktemp)
 
 log() { printf '\n\033[1;36m[provisioning]\033[0m %s\n' "$*"; }
 warn() { printf '\n\033[1;33m[provisioning] AVISO:\033[0m %s\n' "$*"; }
@@ -121,7 +125,7 @@ download() {
     _fetch "$url" "$dest" "$name" && return 0
   fi
   warn "FALLÓ: $name"
-  [[ "$critical" == "1" ]] && FAILED+=("$name")
+  [[ "$critical" == "1" ]] && echo "$name" >> "$FAIL_FILE"
   return 1
 }
 
@@ -139,33 +143,39 @@ check_tokens() {
 hf_dl() { download "$1" "$2" "$3" "${HF_TOKEN:+Authorization: Bearer $HF_TOKEN}"; }
 
 download_models() {
-  # --- Modelo de difusión ----------------------------------------------------
+  # Todas las descargas en paralelo (cada una ya usa 16 conexiones con aria2)
+  local dit te
+  case "$DIT_PRECISION" in
+    bf16) dit="minimax_h3_image_pruned_bf16.safetensors" ;;          # 40.2 GB
+    *)    dit="minimax_h3_image_pruned_int8_convrot.safetensors" ;;  # 21 GB
+  esac
+  case "$TE_VARIANT" in
+    nvfp4) te="qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors" ;;      # 15.7 GB
+    *)     te="qwen3vl_32b_minimax_h3_int8_convrot.safetensors" ;;   # 27.1 GB
+  esac
+
   if [[ "$MODEL_VARIANT" == "safetensors" || "$MODEL_VARIANT" == "both" ]]; then
-    hf_dl "$HF_H3/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors" \
-      "$MODELS_DIR/diffusion_models" "minimax_h3_image_pruned_int8_convrot.safetensors"          # 21 GB
+    hf_dl "$HF_H3/diffusion_models/$dit" "$MODELS_DIR/diffusion_models" "$dit" &
   fi
   if [[ "$MODEL_VARIANT" == "gguf" || "$MODEL_VARIANT" == "both" ]]; then
     hf_dl "$HF_GGUF/MiniMax-H3-Image-Pruned-${GGUF_QUANT}.gguf" \
-      "$MODELS_DIR/unet" "MiniMax-H3-Image-Pruned-${GGUF_QUANT}.gguf"                          # 7-14 GB
+      "$MODELS_DIR/unet" "MiniMax-H3-Image-Pruned-${GGUF_QUANT}.gguf" &
   fi
-
-  # --- Text encoders ---------------------------------------------------------
-  hf_dl "$HF_H3/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors" \
-    "$MODELS_DIR/text_encoders" "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"              # 27.1 GB
+  hf_dl "$HF_H3/text_encoders/$te" "$MODELS_DIR/text_encoders" "$te" &
   if [[ "$SKIP_ENHANCER" != "1" ]]; then
     hf_dl "$HF_H3/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors" \
-      "$MODELS_DIR/text_encoders" "qwen3.5_9b_w4a8_gptq.safetensors"                          # 7.3 GB (Prompt Enhancer)
+      "$MODELS_DIR/text_encoders" "qwen3.5_9b_w4a8_gptq.safetensors" &                          # 7.3 GB (Prompt Enhancer)
   fi
-
-  # --- VAE estándar (respaldo si falla el HDR) -------------------------------
   hf_dl "$HF_H3/vae/minimax_h3_image_vae_fp16.safetensors" \
-    "$MODELS_DIR/vae" "minimax_h3_image_vae_fp16.safetensors"                                  # 1.2 GB
+    "$MODELS_DIR/vae" "minimax_h3_image_vae_fp16.safetensors" &
+  hf_dl "$HF_TAE/taeh3.safetensors"       "$MODELS_DIR/vae_approx" "taeh3.safetensors" &
+  hf_dl "$HF_TAE/taeh3_image.safetensors" "$MODELS_DIR/vae_approx" "taeh3_image.safetensors" &
+  download_hdr_vae &
+  wait
 
-  # --- TAE (preview rápido) --------------------------------------------------
-  hf_dl "$HF_TAE/taeh3.safetensors"       "$MODELS_DIR/vae_approx" "taeh3.safetensors"
-  hf_dl "$HF_TAE/taeh3_image.safetensors" "$MODELS_DIR/vae_approx" "taeh3_image.safetensors"
-
-  download_hdr_vae
+  [[ "$DIT_PRECISION" == "bf16" ]] && warn "Modelo bf16: en el UNETLoader elige $dit"
+  [[ "$TE_VARIANT" == "nvfp4" ]] && warn "Text encoder nvfp4: en el CLIPLoader (Qwen3-VL 32B) elige $te"
+  return 0
 }
 
 download_hdr_vae() {
@@ -210,8 +220,8 @@ main() {
   [[ "$MODEL_VARIANT" == "gguf" ]] && warn "Solo GGUF: en el workflow activa el grupo 'GGUF' y bypasea 'Safetensors'."
   [[ "$GGUF_QUANT" != "Q3_K_M" && "$MODEL_VARIANT" != "safetensors" ]] && \
     warn "Has elegido ${GGUF_QUANT}: selecciónalo a mano en el nodo Unet Loader (GGUF)."
-  if (( ${#FAILED[@]} )); then
-    warn "Descargas fallidas: ${FAILED[*]}"; return 1
+  if [[ -s "$FAIL_FILE" ]]; then
+    warn "Descargas fallidas: $(tr '\n' ' ' < "$FAIL_FILE")"; return 1
   fi
   return 0
 }
