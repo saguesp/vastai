@@ -259,4 +259,16 @@ main() {
   log "Listo. Espacio usado en modelos: $(du -sh "$MODELS_DIR" 2>/dev/null | cut -f1)"
   log "One Node: si ComfyUI ya estaba abierto, reinícialo y recarga el navegador (Ctrl+F5); busca 'One Node' en el lienzo."
   [[ "$MODEL_VARIANT" == "both" ]] && \
-    log "Hay safetensors y GGUF: el
+    log "Hay safetensors y GGUF: el One Node usa los safetensors por defecto; elige el GGUF en su selector si lo prefieres."
+
+  if [[ -s "$FAIL_FILE" ]]; then
+    warn "Descargas críticas fallidas: $(tr '\n' ' ' < "$FAIL_FILE")— el provisioner reintentará (las descargas se reanudan)."
+    rm -f "$FAIL_FILE"
+    exit 1
+  fi
+  rm -f "$FAIL_FILE"
+  log "Provisioning completado sin errores."
+  return 0
+}
+
+main "$@"
