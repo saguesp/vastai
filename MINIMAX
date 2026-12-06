@@ -1,29 +1,29 @@
 #!/bin/bash
 # =============================================================================
-#  vast.ai provisioning — ComfyUI + MiniMax H3 Image
-#  Workflow: AcademiaSD_MiniMaxH3-Image_plus_ultra_v12.json
+#  vast.ai provisioning — ComfyUI + One Node • MiniMax H3 Image
+#  Instala SOLO lo que necesita el nodo propio "ComfyUI-OneNode-MiniMaxH3Image"
+#  (nodos "One Node • MiniMax H3 Image" y "One Node • MiniMax H3 Edit").
 #
 #  Uso: plantilla oficial "ComfyUI" de vast.ai →  variable de entorno
 #       PROVISIONING_SCRIPT=<URL raw de este archivo>
+#
+#  Instalación del nodo (define UNA de las dos; si no defines ninguna, el nodo NO se instala):
+#    ONENODE_REPO      URL git pública del paquete  (p. ej. https://github.com/<usuario>/ComfyUI-OneNode-MiniMaxH3Image)
+#    ONENODE_ZIP_URL   URL directa al .zip del paquete (p. ej. el raw de GitHub de un zip subido a tu repo)
 #
 #  Variables opcionales (Edit template → Environment variables):
 #    HF_TOKEN          token de Hugging Face (los repos usados son públicos)
 #    CIVITAI_TOKEN     token de Civitai (recomendado para el VAE HDR)
 #    MODEL_VARIANT     safetensors | gguf | both     (por defecto: safetensors)
 #    GGUF_QUANT        Q2_K | Q3_K_M | Q4_K_S | Q4_K_M | Q5_K_M  (por defecto: Q3_K_M)
-#    SKIP_ENHANCER     1 = no bajar qwen3.5 9B (Prompt Enhancer)  (por defecto: 0)
 #    INSTALL_SAGEATTN  1 = compilar SageAttention 2 (~10-15 min)  (por defecto: 0)
 #    UPDATE_COMFYUI    1 = actualizar ComfyUI a la última versión (por defecto: 1)
 #    CIVITAI_VERSION_ID  forzar una versión concreta del VAE HDR
 #    DIT_PRECISION     int8 | bf16   modelo de difusión (bf16 = máxima calidad, 40 GB) (por defecto: int8)
 #    TE_VARIANT        int8 | nvfp4  text encoder Qwen3-VL 32B (nvfp4 = 15.7 GB, más rápido en RTX 50xx) (por defecto: int8)
 #
-#  Nodo "ALL in ONE MiniMaxH3" (LeonQ8) — modo Image (texto→imagen, Image Edit, Reference Mix):
-#    H3_IMAGE_MODE     1 = instalar el pack H3 Studio (fork con fix de decode) + sus modelos:
-#                      fl2va, ref2va, video VAE, text encoder nvfp4 y Qwen3.5 2B/4B  (por defecto: 1)
-#    H3_LIGHTX         1 = bajar también el LoRA LightX FL2VA 8 pasos (Kijai, rank 24)  (por defecto: 0)
-#    H3_DISABLE_TELEMETRY  1 = desactivar el contador de imágenes de H3 Studio (GoatCounter) (por defecto: 0)
-#    COMFYUI_REF       commit/tag de ComfyUI a fijar (vacío = última). Probado con el fork: a277b5bf (v0.46.0)
+#  Ya NO se instala: workflow y nodos de AcademiaSD, rgthree, controlnet_aux, Prompt Enhancer (Qwen3.5 9B),
+#  ALL in ONE MiniMaxH3, H3 Studio ni los modelos fl2va/ref2va. El One Node no los usa.
 # =============================================================================
 set -uo pipefail
 
@@ -36,43 +36,30 @@ MODEL_VARIANT=${MODEL_VARIANT:-safetensors}
 DIT_PRECISION=${DIT_PRECISION:-int8}
 TE_VARIANT=${TE_VARIANT:-int8}
 GGUF_QUANT=${GGUF_QUANT:-Q3_K_M}
-SKIP_ENHANCER=${SKIP_ENHANCER:-0}
 INSTALL_SAGEATTN=${INSTALL_SAGEATTN:-0}
 UPDATE_COMFYUI=${UPDATE_COMFYUI:-1}
 HF_TOKEN=${HF_TOKEN:-}
 CIVITAI_TOKEN=${CIVITAI_TOKEN:-}
-H3_IMAGE_MODE=${H3_IMAGE_MODE:-1}
-H3_LIGHTX=${H3_LIGHTX:-0}
-H3_DISABLE_TELEMETRY=${H3_DISABLE_TELEMETRY:-0}
-COMFYUI_REF=${COMFYUI_REF:-}
+ONENODE_REPO=${ONENODE_REPO:-}
+ONENODE_ZIP_URL=${ONENODE_ZIP_URL:-}
 
 HF_H3="https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/main"
 HF_GGUF="https://huggingface.co/Abiray/MiniMax-H3-Image-GGUF/resolve/main"
 HF_TAE="https://huggingface.co/Kijai/MiniMax-H3-TAE/resolve/main/vae_approx"
 CIVITAI_MODEL_ID=3045662
-WORKFLOW_URL="https://raw.githubusercontent.com/AcademiaSD/comfyui_AcademiaSD/main/example_workflows/AcademiaSD_MiniMaxH3-Image_plus_ultra_v12.json"
+ONENODE_DIR_NAME="ComfyUI-OneNode-MiniMaxH3Image"
 
-# Modo Image del nodo ALL in ONE: modelos oficiales fl2va/ref2va (no son los de MiniMax-H3-Image)
-HF_H3_ALL="https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main"
-HF_QWEN35="https://huggingface.co/Comfy-Org/Qwen3.5/resolve/main/text_encoders"
-HF_LIGHTX="https://huggingface.co/Kijai/MiniMax-H3_comfy/resolve/main/loras"
-# H3 Studio: el upstream (thaakeno) falla con ComfyUI >= 0.40 al decodificar (TypeError en tiled_decode).
-# El fork de LeonQ8 lleva el arreglo (PR #73) en este commit, el mismo que fija su instalador oficial.
-H3_STUDIO_REPO="https://github.com/LeonQ8/ComfyUI-MiniMax-H3-Studio"
-H3_STUDIO_COMMIT="29da5a3d7ac17d8e2833bbe5268c606406473f9d"
-
+# Nodos de terceros que usa el One Node (todos opcionales dentro del nodo: si faltan, los salta con un aviso)
 NODES=(
-  "https://github.com/AcademiaSD/comfyui_AcademiaSD"
-  "https://github.com/city96/ComfyUI-GGUF"
-  "https://github.com/kijai/ComfyUI-KJNodes"
-  "https://github.com/rgthree/rgthree-comfy"
-  "https://github.com/lunaaispace-eng/ComfyUI-DeGrid"
-  "https://github.com/Fannovel16/comfyui_controlnet_aux"
-  "https://github.com/LeonQ8/ComfyUI-ALLinONE-MinimaxH3"   # nodo "ALL in ONE MiniMaxH3" (sin requirements.txt; usa 'av', ya en PIP_PACKAGES)
+  "https://github.com/kijai/ComfyUI-KJNodes"             # vista previa TAE, SageAttention, fp16 accumulation
+  "https://github.com/lunaaispace-eng/ComfyUI-DeGrid"    # opción "degrid" (activada por defecto en el nodo visual)
 )
-
 APT_PACKAGES=(aria2)
-PIP_PACKAGES=(gguf huggingface_hub transformers safetensors av)
+PIP_PACKAGES=()
+if [[ "$MODEL_VARIANT" != "safetensors" ]]; then         # el GGUF solo hace falta si vas a usar modelos .gguf
+  NODES+=("https://github.com/city96/ComfyUI-GGUF")
+  PIP_PACKAGES+=(gguf)
+fi
 
 FAIL_FILE=$(mktemp)
 
@@ -90,16 +77,11 @@ install_apt() {
 
 update_comfyui() {
   [[ "$UPDATE_COMFYUI" == "1" ]] || return 0
-  log "Actualizando ComfyUI (el workflow necesita >= 0.45: MiniMaxH3ImageConditioning, comfy kitchen attention)"
+  log "Actualizando ComfyUI (el One Node necesita >= 0.45: nodos nativos MiniMaxH3ImageConditioning, SamplerLCM, EasyCache, ModelAttentionBackend)"
   cd "$COMFYUI_DIR" || return 1
   git fetch --all --tags -q
-  if [[ -n "$COMFYUI_REF" ]]; then
-    log "Fijando ComfyUI en $COMFYUI_REF"
-    git checkout -q "$COMFYUI_REF" || warn "no pude hacer checkout de COMFYUI_REF=$COMFYUI_REF"
-  else
-    git checkout -q master 2>/dev/null || git checkout -q main 2>/dev/null
-    git pull -q --ff-only || warn "git pull de ComfyUI falló"
-  fi
+  git checkout -q master 2>/dev/null || git checkout -q main 2>/dev/null
+  git pull -q --ff-only || warn "git pull de ComfyUI falló"
   pip install --no-cache-dir -q -r requirements.txt
 }
 
@@ -115,34 +97,57 @@ install_nodes() {
     fi
     [[ -f "$dir/requirements.txt" ]] && pip install --no-cache-dir -q -r "$dir/requirements.txt"
   done
-  pip install --no-cache-dir -q "${PIP_PACKAGES[@]}"
+  if [[ ${#PIP_PACKAGES[@]} -gt 0 ]]; then
+    pip install --no-cache-dir -q "${PIP_PACKAGES[@]}"
+  fi
 }
 
-# H3 Studio (fork con fix de decode) fijado a un commit. Es la dependencia del modo Image del nodo ALL in ONE.
-install_h3_studio() {
-  [[ "$H3_IMAGE_MODE" == "1" ]] || return 0
-  local dir="${COMFYUI_DIR}/custom_nodes/ComfyUI-MiniMax-H3-Studio"
-  log "Instalando H3 Studio (fork LeonQ8 @ ${H3_STUDIO_COMMIT:0:7}, fix de decode para ComfyUI >= 0.40)"
-  # Clon completo (sin --depth): el commit fijado no está en la rama principal
-  if [[ ! -d "$dir/.git" ]]; then
-    git clone -q "$H3_STUDIO_REPO" "$dir" || { warn "fallo al clonar H3 Studio; el modo Image no funcionará"; return 0; }
+# One Node • MiniMax H3: el paquete propio, desde un repo git o desde un zip.
+install_onenode() {
+  local dir="${COMFYUI_DIR}/custom_nodes/${ONENODE_DIR_NAME}"
+  if [[ -n "$ONENODE_REPO" ]]; then
+    if [[ -d "$dir/.git" ]]; then
+      log "Actualizando One Node"
+      GIT_TERMINAL_PROMPT=0 git -C "$dir" pull -q --ff-only || warn "no pude actualizar One Node"
+    elif [[ -e "$dir" ]]; then
+      warn "$dir ya existe y no es un repo git; no lo toco. Bórralo si quieres instalarlo desde ONENODE_REPO."
+      return 0
+    else
+      log "Instalando One Node desde $ONENODE_REPO"
+      GIT_TERMINAL_PROMPT=0 git clone -q "$ONENODE_REPO" "$dir" \
+        || { warn "fallo al clonar One Node (¿repo privado o URL incorrecta?)"; return 0; }
+    fi
+  elif [[ -n "$ONENODE_ZIP_URL" ]]; then
+    log "Instalando One Node desde zip"
+    local tmp src n; tmp=$(mktemp -d)
+    if ! wget -q -O "$tmp/node.zip" "$ONENODE_ZIP_URL" || [[ ! -s "$tmp/node.zip" ]]; then
+      warn "no pude bajar ONENODE_ZIP_URL (¿URL incorrecta o repo privado?)"; rm -rf "$tmp"; return 0
+    fi
+    python3 -m zipfile -e "$tmp/node.zip" "$tmp/x" 2>/dev/null || { warn "el zip de One Node no se puede abrir"; rm -rf "$tmp"; return 0; }
+    src="$tmp/x"; n=$(find "$src" -mindepth 1 -maxdepth 1 | wc -l)
+    if [[ "$n" -eq 1 && -d "$(find "$src" -mindepth 1 -maxdepth 1)" ]]; then
+      src="$(find "$src" -mindepth 1 -maxdepth 1)"        # el zip trae una carpeta raíz
+    fi
+    if [[ ! -f "$src/__init__.py" ]]; then
+      warn "el zip no parece un nodo de ComfyUI (falta __init__.py); no se instala"; rm -rf "$tmp"; return 0
+    fi
+    rm -rf "$dir" && mv "$src" "$dir" && rm -rf "$tmp"
+  elif [[ -d "$dir" ]]; then
+    log "One Node ya estaba instalado (ONENODE_REPO / ONENODE_ZIP_URL sin definir: no se actualiza)"
   else
-    git -C "$dir" fetch -q --all || warn "no pude hacer fetch de H3 Studio"
+    warn "ONENODE_REPO y ONENODE_ZIP_URL sin definir: el One Node NO se instalará. Define una de las dos en la plantilla."
+    return 0
   fi
-  git -C "$dir" checkout -q "$H3_STUDIO_COMMIT" \
-    || warn "no pude fijar H3 Studio en $H3_STUDIO_COMMIT (el modo Image puede fallar al decodificar)"
   [[ -f "$dir/requirements.txt" ]] && pip install --no-cache-dir -q -r "$dir/requirements.txt"
-  if [[ "$H3_DISABLE_TELEMETRY" == "1" ]]; then
-    touch "$dir/.h3studio-telemetry-disabled" && log "Telemetría de H3 Studio desactivada"
-  fi
+  return 0
 }
 
 install_sageattention() {
   [[ "$INSTALL_SAGEATTN" == "1" ]] || return 0
-  log "Compilando SageAttention 2 (grupo 'Patch Sage Attn accelerator', viene bypass)"
+  log "Compilando SageAttention 2 (opción 'sage' del One Node, viene desactivada)"
   pip install --no-cache-dir -q ninja packaging wheel
   MAX_JOBS=${MAX_JOBS:-8} pip install --no-build-isolation -q "git+https://github.com/thu-ml/SageAttention.git" \
-    || warn "SageAttention no compiló; deja ese grupo en bypass"
+    || warn "SageAttention no compiló; deja la opción 'sage' desactivada"
 }
 
 # download <url> <carpeta_destino> <nombre_archivo> [cabecera_auth]
@@ -207,45 +212,17 @@ download_models() {
       "$MODELS_DIR/unet" "MiniMax-H3-Image-Pruned-${GGUF_QUANT}.gguf" &
   fi
   hf_dl "$HF_H3/text_encoders/$te" "$MODELS_DIR/text_encoders" "$te" &
-  if [[ "$SKIP_ENHANCER" != "1" ]]; then
-    hf_dl "$HF_H3/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors" \
-      "$MODELS_DIR/text_encoders" "qwen3.5_9b_w4a8_gptq.safetensors" &                          # 7.3 GB (Prompt Enhancer)
-  fi
   hf_dl "$HF_H3/vae/minimax_h3_image_vae_fp16.safetensors" \
-    "$MODELS_DIR/vae" "minimax_h3_image_vae_fp16.safetensors" &
-  hf_dl "$HF_TAE/taeh3.safetensors"       "$MODELS_DIR/vae_approx" "taeh3.safetensors" &
-  hf_dl "$HF_TAE/taeh3_image.safetensors" "$MODELS_DIR/vae_approx" "taeh3_image.safetensors" &
+    "$MODELS_DIR/vae" "minimax_h3_image_vae_fp16.safetensors" &                                # 1.17 GB (VAE estándar, respaldo del HDR)
+  hf_dl "$HF_TAE/taeh3.safetensors" "$MODELS_DIR/vae_approx" "taeh3.safetensors" &       # ~10 MB (vista previa; es el único TAE que pide el nodo)
   download_hdr_vae &
-  queue_h3_image_downloads
   wait
 
-  [[ "$DIT_PRECISION" == "bf16" ]] && warn "Modelo bf16: en el UNETLoader elige $dit"
-  [[ "$TE_VARIANT" == "nvfp4" ]] && warn "Text encoder nvfp4: en el CLIPLoader (Qwen3-VL 32B) elige $te"
+  # El One Node elige solo el modelo si es el único; con varios en disco prefiere int8, así que se avisa.
+  if [[ "$DIT_PRECISION" == "bf16" || "$TE_VARIANT" == "nvfp4" ]]; then
+    log "Usas ${dit%%.*} + ${te%%.*}: si en disco hay más modelos de MiniMax (p. ej. de otra instalación), el One Node usará int8 por defecto; elige estos en su selector."
+  fi
   return 0
-}
-
-# Modelos del modo Image del nodo ALL in ONE. Se lanzan en segundo plano; el 'wait' está en download_models.
-queue_h3_image_downloads() {
-  [[ "$H3_IMAGE_MODE" == "1" ]] || return 0
-  local f
-  for f in minimax_h3_fl2va_pruned_int8_convrot.safetensors minimax_h3_ref2va_pruned_int8_convrot.safetensors; do
-    hf_dl "$HF_H3_ALL/diffusion_models/$f" "$MODELS_DIR/diffusion_models" "$f" &
-  done
-  # El nodo espera por defecto el text encoder nvfp4. Si TE_VARIANT ya es nvfp4, download_models lo está bajando:
-  # no se repite para no tener dos descargas escribiendo el mismo archivo.
-  if [[ "$TE_VARIANT" != "nvfp4" ]]; then
-    hf_dl "$HF_H3/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors" \
-      "$MODELS_DIR/text_encoders" "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors" &         # 15.7 GB
-  fi
-  hf_dl "$HF_H3_ALL/vae/minimax_h3_video_vae_fp16.safetensors" \
-    "$MODELS_DIR/vae" "minimax_h3_video_vae_fp16.safetensors" &
-  for f in qwen3.5_2b_bf16.safetensors qwen3.5_4b_bf16.safetensors; do                      # 4.55 GB + 9.32 GB (analizador / writer)
-    hf_dl "$HF_QWEN35/$f" "$MODELS_DIR/text_encoders" "$f" &
-  done
-  if [[ "$H3_LIGHTX" == "1" ]]; then
-    local lx="minimax_h3_fl2v_lightx2v_turbo_8step_v1.0_resized_avg_rank_24_bf16.safetensors"
-    hf_dl "$HF_LIGHTX/$lx" "$MODELS_DIR/loras" "$lx" &
-  fi
 }
 
 download_hdr_vae() {
@@ -256,21 +233,13 @@ download_hdr_vae() {
       | python3 -c 'import sys,json; print(json.load(sys.stdin)["modelVersions"][0]["id"])' 2>/dev/null)
   fi
   if [[ -z "$vid" ]]; then
-    warn "No pude consultar Civitai. Elige minimax_h3_image_vae_fp16.safetensors en el VAELoader."
+    warn "No pude consultar Civitai: sin VAE HDR. El One Node usará el VAE estándar (minimax_h3_image_vae_fp16)."
     return 0
   fi
   local url="https://civitai.com/api/download/models/${vid}?type=Model&format=SafeTensor"
   [[ -n "$CIVITAI_TOKEN" ]] && url="${url}&token=${CIVITAI_TOKEN}"
   download "$url" "$MODELS_DIR/vae" "$name" "" 0 \
-    || warn "Fallo al bajar el VAE HDR (¿falta CIVITAI_TOKEN?). Usa el VAE estándar en el VAELoader."
-}
-
-install_workflow() {
-  local wf_dir="${COMFYUI_DIR}/user/default/workflows"
-  mkdir -p "$wf_dir"
-  log "Copiando workflow a Workflows"
-  wget -q -O "$wf_dir/AcademiaSD_MiniMaxH3-Image_plus_ultra_v12.json" "$WORKFLOW_URL" \
-    || warn "no se pudo bajar el workflow"
+    || warn "Fallo al bajar el VAE HDR (¿falta CIVITAI_TOKEN?). El One Node usará el VAE estándar."
 }
 
 # ---------------------------------------------------------------------------
@@ -278,21 +247,18 @@ main() {
   if [[ ! -d "$COMFYUI_DIR" ]]; then
     warn "No encuentro ComfyUI en $COMFYUI_DIR. ¿Estás usando la plantilla ComfyUI de vast.ai?"; exit 1
   fi
-  log "Inicio — variante=$MODEL_VARIANT gguf=$GGUF_QUANT"
+  log "Inicio — One Node • MiniMax H3 | variante=$MODEL_VARIANT dit=$DIT_PRECISION te=$TE_VARIANT"
   check_tokens
   install_apt
   update_comfyui
   install_nodes
-  install_h3_studio
+  install_onenode
   install_sageattention
   download_models
-  install_workflow
   log "Listo. Espacio usado en modelos: $(du -sh "$MODELS_DIR" 2>/dev/null | cut -f1)"
-  [[ "$MODEL_VARIANT" == "gguf" ]] && warn "Solo GGUF: en el workflow activa el grupo 'GGUF' y bypasea 'Safetensors'."
-  [[ "$GGUF_QUANT" != "Q3_K_M" && "$MODEL_VARIANT" != "safetensors" ]] && \
-    warn "Has elegido ${GGUF_QUANT}: selecciónalo a mano en el nodo Unet Loader (GGUF)."
-  [[ "$H3_IMAGE_MODE" == "1" ]] && \
-    log "Nodo ALL in ONE MiniMaxH3: doble clic en el lienzo → buscar 'ALL in ONE MiniMaxH3' → modo Image → Image Edit"
+  log "One Node: si ComfyUI ya estaba abierto, reinícialo y recarga el navegador (Ctrl+F5); busca 'One Node' en el lienzo."
+  [[ "$MODEL_VARIANT" == "both" ]] && \
+    log "Hay safetensors y GGUF: el One Node usa el safetensors por defecto; elige el .gguf (${GGUF_QUANT}) en su selector de modelo."
   if [[ -s "$FAIL_FILE" ]]; then
     warn "Descargas fallidas: $(tr '\n' ' ' < "$FAIL_FILE")"; return 1
   fi
