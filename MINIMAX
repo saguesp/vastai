@@ -17,6 +17,13 @@
 #    CIVITAI_VERSION_ID  forzar una versión concreta del VAE HDR
 #    DIT_PRECISION     int8 | bf16   modelo de difusión (bf16 = máxima calidad, 40 GB) (por defecto: int8)
 #    TE_VARIANT        int8 | nvfp4  text encoder Qwen3-VL 32B (nvfp4 = 15.7 GB, más rápido en RTX 50xx) (por defecto: int8)
+#
+#  Nodo "ALL in ONE MiniMaxH3" (LeonQ8) — modo Image (texto→imagen, Image Edit, Reference Mix):
+#    H3_IMAGE_MODE     1 = instalar el pack H3 Studio (fork con fix de decode) + sus modelos:
+#                      fl2va, ref2va, video VAE, text encoder nvfp4 y Qwen3.5 2B/4B  (por defecto: 1)
+#    H3_LIGHTX         1 = bajar también el LoRA LightX FL2VA 8 pasos (Kijai, rank 24)  (por defecto: 0)
+#    H3_DISABLE_TELEMETRY  1 = desactivar el contador de imágenes de H3 Studio (GoatCounter) (por defecto: 0)
+#    COMFYUI_REF       commit/tag de ComfyUI a fijar (vacío = última). Probado con el fork: a277b5bf (v0.46.0)
 # =============================================================================
 set -uo pipefail
 
@@ -34,12 +41,25 @@ INSTALL_SAGEATTN=${INSTALL_SAGEATTN:-0}
 UPDATE_COMFYUI=${UPDATE_COMFYUI:-1}
 HF_TOKEN=${HF_TOKEN:-}
 CIVITAI_TOKEN=${CIVITAI_TOKEN:-}
+H3_IMAGE_MODE=${H3_IMAGE_MODE:-1}
+H3_LIGHTX=${H3_LIGHTX:-0}
+H3_DISABLE_TELEMETRY=${H3_DISABLE_TELEMETRY:-0}
+COMFYUI_REF=${COMFYUI_REF:-}
 
 HF_H3="https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/main"
 HF_GGUF="https://huggingface.co/Abiray/MiniMax-H3-Image-GGUF/resolve/main"
 HF_TAE="https://huggingface.co/Kijai/MiniMax-H3-TAE/resolve/main/vae_approx"
 CIVITAI_MODEL_ID=3045662
 WORKFLOW_URL="https://raw.githubusercontent.com/AcademiaSD/comfyui_AcademiaSD/main/example_workflows/AcademiaSD_MiniMaxH3-Image_plus_ultra_v12.json"
+
+# Modo Image del nodo ALL in ONE: modelos oficiales fl2va/ref2va (no son los de MiniMax-H3-Image)
+HF_H3_ALL="https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main"
+HF_QWEN35="https://huggingface.co/Comfy-Org/Qwen3.5/resolve/main/text_encoders"
+HF_LIGHTX="https://huggingface.co/Kijai/MiniMax-H3_comfy/resolve/main/loras"
+# H3 Studio: el upstream (thaakeno) falla con ComfyUI >= 0.40 al decodificar (TypeError en tiled_decode).
+# El fork de LeonQ8 lleva el arreglo (PR #73) en este commit, el mismo que fija su instalador oficial.
+H3_STUDIO_REPO="https://github.com/LeonQ8/ComfyUI-MiniMax-H3-Studio"
+H3_STUDIO_COMMIT="29da5a3d7ac17d8e2833bbe5268c606406473f9d"
 
 NODES=(
   "https://github.com/AcademiaSD/comfyui_AcademiaSD"
@@ -48,6 +68,7 @@ NODES=(
   "https://github.com/rgthree/rgthree-comfy"
   "https://github.com/lunaaispace-eng/ComfyUI-DeGrid"
   "https://github.com/Fannovel16/comfyui_controlnet_aux"
+  "https://github.com/LeonQ8/ComfyUI-ALLinONE-MinimaxH3"   # nodo "ALL in ONE MiniMaxH3" (sin requirements.txt; usa 'av', ya en PIP_PACKAGES)
 )
 
 APT_PACKAGES=(aria2)
@@ -72,8 +93,13 @@ update_comfyui() {
   log "Actualizando ComfyUI (el workflow necesita >= 0.45: MiniMaxH3ImageConditioning, comfy kitchen attention)"
   cd "$COMFYUI_DIR" || return 1
   git fetch --all --tags -q
-  git checkout -q master 2>/dev/null || git checkout -q main 2>/dev/null
-  git pull -q --ff-only || warn "git pull de ComfyUI falló"
+  if [[ -n "$COMFYUI_REF" ]]; then
+    log "Fijando ComfyUI en $COMFYUI_REF"
+    git checkout -q "$COMFYUI_REF" || warn "no pude hacer checkout de COMFYUI_REF=$COMFYUI_REF"
+  else
+    git checkout -q master 2>/dev/null || git checkout -q main 2>/dev/null
+    git pull -q --ff-only || warn "git pull de ComfyUI falló"
+  fi
   pip install --no-cache-dir -q -r requirements.txt
 }
 
@@ -90,6 +116,25 @@ install_nodes() {
     [[ -f "$dir/requirements.txt" ]] && pip install --no-cache-dir -q -r "$dir/requirements.txt"
   done
   pip install --no-cache-dir -q "${PIP_PACKAGES[@]}"
+}
+
+# H3 Studio (fork con fix de decode) fijado a un commit. Es la dependencia del modo Image del nodo ALL in ONE.
+install_h3_studio() {
+  [[ "$H3_IMAGE_MODE" == "1" ]] || return 0
+  local dir="${COMFYUI_DIR}/custom_nodes/ComfyUI-MiniMax-H3-Studio"
+  log "Instalando H3 Studio (fork LeonQ8 @ ${H3_STUDIO_COMMIT:0:7}, fix de decode para ComfyUI >= 0.40)"
+  # Clon completo (sin --depth): el commit fijado no está en la rama principal
+  if [[ ! -d "$dir/.git" ]]; then
+    git clone -q "$H3_STUDIO_REPO" "$dir" || { warn "fallo al clonar H3 Studio; el modo Image no funcionará"; return 0; }
+  else
+    git -C "$dir" fetch -q --all || warn "no pude hacer fetch de H3 Studio"
+  fi
+  git -C "$dir" checkout -q "$H3_STUDIO_COMMIT" \
+    || warn "no pude fijar H3 Studio en $H3_STUDIO_COMMIT (el modo Image puede fallar al decodificar)"
+  [[ -f "$dir/requirements.txt" ]] && pip install --no-cache-dir -q -r "$dir/requirements.txt"
+  if [[ "$H3_DISABLE_TELEMETRY" == "1" ]]; then
+    touch "$dir/.h3studio-telemetry-disabled" && log "Telemetría de H3 Studio desactivada"
+  fi
 }
 
 install_sageattention() {
@@ -171,11 +216,36 @@ download_models() {
   hf_dl "$HF_TAE/taeh3.safetensors"       "$MODELS_DIR/vae_approx" "taeh3.safetensors" &
   hf_dl "$HF_TAE/taeh3_image.safetensors" "$MODELS_DIR/vae_approx" "taeh3_image.safetensors" &
   download_hdr_vae &
+  queue_h3_image_downloads
   wait
 
   [[ "$DIT_PRECISION" == "bf16" ]] && warn "Modelo bf16: en el UNETLoader elige $dit"
   [[ "$TE_VARIANT" == "nvfp4" ]] && warn "Text encoder nvfp4: en el CLIPLoader (Qwen3-VL 32B) elige $te"
   return 0
+}
+
+# Modelos del modo Image del nodo ALL in ONE. Se lanzan en segundo plano; el 'wait' está en download_models.
+queue_h3_image_downloads() {
+  [[ "$H3_IMAGE_MODE" == "1" ]] || return 0
+  local f
+  for f in minimax_h3_fl2va_pruned_int8_convrot.safetensors minimax_h3_ref2va_pruned_int8_convrot.safetensors; do
+    hf_dl "$HF_H3_ALL/diffusion_models/$f" "$MODELS_DIR/diffusion_models" "$f" &
+  done
+  # El nodo espera por defecto el text encoder nvfp4. Si TE_VARIANT ya es nvfp4, download_models lo está bajando:
+  # no se repite para no tener dos descargas escribiendo el mismo archivo.
+  if [[ "$TE_VARIANT" != "nvfp4" ]]; then
+    hf_dl "$HF_H3/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors" \
+      "$MODELS_DIR/text_encoders" "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors" &         # 15.7 GB
+  fi
+  hf_dl "$HF_H3_ALL/vae/minimax_h3_video_vae_fp16.safetensors" \
+    "$MODELS_DIR/vae" "minimax_h3_video_vae_fp16.safetensors" &
+  for f in qwen3.5_2b_bf16.safetensors qwen3.5_4b_bf16.safetensors; do                      # 4.55 GB + 9.32 GB (analizador / writer)
+    hf_dl "$HF_QWEN35/$f" "$MODELS_DIR/text_encoders" "$f" &
+  done
+  if [[ "$H3_LIGHTX" == "1" ]]; then
+    local lx="minimax_h3_fl2v_lightx2v_turbo_8step_v1.0_resized_avg_rank_24_bf16.safetensors"
+    hf_dl "$HF_LIGHTX/$lx" "$MODELS_DIR/loras" "$lx" &
+  fi
 }
 
 download_hdr_vae() {
@@ -213,6 +283,7 @@ main() {
   install_apt
   update_comfyui
   install_nodes
+  install_h3_studio
   install_sageattention
   download_models
   install_workflow
@@ -220,6 +291,8 @@ main() {
   [[ "$MODEL_VARIANT" == "gguf" ]] && warn "Solo GGUF: en el workflow activa el grupo 'GGUF' y bypasea 'Safetensors'."
   [[ "$GGUF_QUANT" != "Q3_K_M" && "$MODEL_VARIANT" != "safetensors" ]] && \
     warn "Has elegido ${GGUF_QUANT}: selecciónalo a mano en el nodo Unet Loader (GGUF)."
+  [[ "$H3_IMAGE_MODE" == "1" ]] && \
+    log "Nodo ALL in ONE MiniMaxH3: doble clic en el lienzo → buscar 'ALL in ONE MiniMaxH3' → modo Image → Image Edit"
   if [[ -s "$FAIL_FILE" ]]; then
     warn "Descargas fallidas: $(tr '\n' ' ' < "$FAIL_FILE")"; return 1
   fi
