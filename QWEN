@@ -1,0 +1,253 @@
+#!/bin/bash
+# =============================================================================
+#  vast.ai provisioning — ComfyUI + One Node • Qwen Image 2.1
+#  Instala SOLO lo que necesita el nodo propio "ComfyUI-OneNode-QwenImage21".
+#
+#  Uso: plantilla oficial "ComfyUI" de vast.ai →  variable de entorno
+#       PROVISIONING_SCRIPT=<URL raw de este archivo>
+#
+#  Instalación del nodo (por defecto, el zip de tu repo saguesp/vastai):
+#    ONENODE_ZIP_URL   URL directa al .zip del paquete
+#                      (por defecto: https://raw.githubusercontent.com/saguesp/vastai/refs/heads/main/ComfyUI-OneNode-QwenImage21.zip)
+#    ONENODE_REPO      URL git pública del paquete (si la defines, tiene prioridad sobre el zip)
+#
+#  Variables opcionales (Edit template → Environment variables):
+#    HF_TOKEN          token de Hugging Face (los repos usados son públicos)
+#    DIT_PRECISION     bf16 | int8     modelo de difusión (bf16 = 14.2 GB, máxima calidad; int8 = 7.3 GB, el del workflow) (defecto: bf16)
+#    TE_VARIANT        bf16 | int8 | w4a8   text encoder Qwen3-VL 8B (17.5 / 9.4 / 6.3 GB) (defecto: bf16)
+#    CONTROLNET        bf16 | int8 | none   ControlNet Fun union (pose/depth/canny + inpaint) (7.6 / 3.8 GB) (defecto: bf16)
+#
+#  Por defecto se baja todo en bf16 (máxima calidad): ~41 GB de modelos. Pide un disco de 80 GB o más.
+#    INSTALL_TURBO     1 = turbo LoRA oficial (0.9 GB, 8 pasos, CFG 1)   (defecto: 1)
+#    INSTALL_CN_AUX    1 = comfyui_controlnet_aux (preprocesadores DWPose y Depth Anything V2) (defecto: 1)
+#    INSTALL_SAGEATTN  1 = compilar SageAttention 2 (~10-15 min) para la opción "sage" (defecto: 0)
+#    UPDATE_COMFYUI    1 = actualizar ComfyUI a la última versión (defecto: 1)
+#
+#  NO se instala: nodos ni workflow de AcademiaSD, rgthree, Impact Pack, GGUF, Prompt Enhancer.
+#  Licencia de los pesos: "qwen-research" (uso de investigación / no comercial). Léela antes de usarlo para trabajo.
+# =============================================================================
+set -uo pipefail
+
+source /venv/main/bin/activate 2>/dev/null || true
+WORKSPACE=${WORKSPACE:-/workspace}
+COMFYUI_DIR=${COMFYUI_DIR:-${WORKSPACE}/ComfyUI}
+MODELS_DIR="${COMFYUI_DIR}/models"
+
+DIT_PRECISION=${DIT_PRECISION:-bf16}
+TE_VARIANT=${TE_VARIANT:-bf16}
+CONTROLNET=${CONTROLNET:-bf16}
+INSTALL_TURBO=${INSTALL_TURBO:-1}
+INSTALL_CN_AUX=${INSTALL_CN_AUX:-1}
+INSTALL_SAGEATTN=${INSTALL_SAGEATTN:-0}
+UPDATE_COMFYUI=${UPDATE_COMFYUI:-1}
+HF_TOKEN=${HF_TOKEN:-}
+ONENODE_REPO=${ONENODE_REPO:-}
+ONENODE_ZIP_URL=${ONENODE_ZIP_URL:-https://raw.githubusercontent.com/saguesp/vastai/refs/heads/main/ComfyUI-OneNode-QwenImage21.zip}
+
+HF_QWEN="https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main"
+ONENODE_DIR_NAME="ComfyUI-OneNode-QwenImage21"
+
+# Nodos de terceros que usa el One Node (todos opcionales dentro del nodo: si faltan, los salta con un aviso)
+NODES=(
+  "https://github.com/kijai/ComfyUI-KJNodes"             # fp16 accumulation y SageAttention
+  "https://github.com/lunaaispace-eng/ComfyUI-DeGrid"    # quita la rejilla de 2 px del VAE de Qwen (activado por defecto)
+)
+[[ "$INSTALL_CN_AUX" == "1" ]] && NODES+=("https://github.com/Fannovel16/comfyui_controlnet_aux")  # control = pose / depth
+APT_PACKAGES=(aria2)
+
+FAIL_FILE=$(mktemp)
+
+log() { printf '\n\033[1;36m[provisioning]\033[0m %s\n' "$*"; }
+warn() { printf '\n\033[1;33m[provisioning] AVISO:\033[0m %s\n' "$*"; }
+
+# ---------------------------------------------------------------------------
+install_apt() {
+  log "Paquetes del sistema: ${APT_PACKAGES[*]}"
+  if command -v apt-get >/dev/null; then
+    local SUDO=""; [[ $EUID -ne 0 ]] && sudo -n true 2>/dev/null && SUDO=sudo
+    $SUDO apt-get update -qq && $SUDO apt-get install -y -qq "${APT_PACKAGES[@]}" || warn "apt falló; se usará wget"
+  fi
+}
+
+update_comfyui() {
+  [[ "$UPDATE_COMFYUI" == "1" ]] || return 0
+  log "Actualizando ComfyUI (el One Node necesita los nodos nativos de Qwen Image 2.1: TextEncodeQwenImage21, Fun ControlNet)"
+  cd "$COMFYUI_DIR" || return 1
+  git fetch --all --tags -q
+  git checkout -q master 2>/dev/null || git checkout -q main 2>/dev/null
+  git pull -q --ff-only || warn "git pull de ComfyUI falló"
+  pip install --no-cache-dir -q -r requirements.txt
+}
+
+install_nodes() {
+  for repo in "${NODES[@]}"; do
+    dir="${COMFYUI_DIR}/custom_nodes/${repo##*/}"
+    if [[ -d "$dir/.git" ]]; then
+      log "Actualizando nodo: ${repo##*/}"
+      git -C "$dir" pull -q --ff-only || warn "no se pudo actualizar $dir"
+    else
+      log "Instalando nodo: ${repo##*/}"
+      git clone -q --recursive "$repo" "$dir" || { warn "fallo al clonar $repo"; continue; }
+    fi
+    [[ -f "$dir/requirements.txt" ]] && pip install --no-cache-dir -q -r "$dir/requirements.txt"
+  done
+}
+
+# One Node • Qwen Image 2.1: el paquete propio, desde un repo git o desde un zip.
+install_onenode() {
+  local dir="${COMFYUI_DIR}/custom_nodes/${ONENODE_DIR_NAME}"
+  if [[ -n "$ONENODE_REPO" ]]; then
+    if [[ -d "$dir/.git" ]]; then
+      log "Actualizando One Node"
+      GIT_TERMINAL_PROMPT=0 git -C "$dir" pull -q --ff-only || warn "no pude actualizar One Node"
+    elif [[ -e "$dir" ]]; then
+      warn "$dir ya existe y no es un repo git; no lo toco. Bórralo si quieres instalarlo desde ONENODE_REPO."
+      return 0
+    else
+      log "Instalando One Node desde $ONENODE_REPO"
+      GIT_TERMINAL_PROMPT=0 git clone -q "$ONENODE_REPO" "$dir" \
+        || { warn "fallo al clonar One Node (¿repo privado o URL incorrecta?)"; return 0; }
+    fi
+  elif [[ -n "$ONENODE_ZIP_URL" ]]; then
+    log "Instalando One Node desde zip: $ONENODE_ZIP_URL"
+    local tmp src n; tmp=$(mktemp -d)
+    if ! wget -q -O "$tmp/node.zip" "$ONENODE_ZIP_URL" || [[ ! -s "$tmp/node.zip" ]]; then
+      warn "no pude bajar el zip del One Node (¿lo has subido al repo? ¿URL correcta? ¿repo público?)"; rm -rf "$tmp"; return 0
+    fi
+    python3 -m zipfile -e "$tmp/node.zip" "$tmp/x" 2>/dev/null || { warn "el zip de One Node no se puede abrir"; rm -rf "$tmp"; return 0; }
+    src="$tmp/x"; n=$(find "$src" -mindepth 1 -maxdepth 1 | wc -l)
+    if [[ "$n" -eq 1 && -d "$(find "$src" -mindepth 1 -maxdepth 1)" ]]; then
+      src="$(find "$src" -mindepth 1 -maxdepth 1)"        # el zip trae una carpeta raíz
+    fi
+    if [[ ! -f "$src/__init__.py" ]]; then
+      warn "el zip no parece un nodo de ComfyUI (falta __init__.py); no se instala"; rm -rf "$tmp"; return 0
+    fi
+    rm -rf "$dir" && mv "$src" "$dir" && rm -rf "$tmp"
+  elif [[ -d "$dir" ]]; then
+    log "One Node ya estaba instalado (ONENODE_REPO / ONENODE_ZIP_URL vacíos: no se actualiza)"
+  else
+    warn "ONENODE_REPO y ONENODE_ZIP_URL vacíos: el One Node NO se instalará."
+    return 0
+  fi
+  [[ -f "$dir/requirements.txt" ]] && pip install --no-cache-dir -q -r "$dir/requirements.txt"
+  return 0
+}
+
+install_sageattention() {
+  [[ "$INSTALL_SAGEATTN" == "1" ]] || return 0
+  log "Compilando SageAttention 2 (opción attention = 'sage' del One Node)"
+  pip install --no-cache-dir -q ninja packaging wheel
+  MAX_JOBS=${MAX_JOBS:-8} pip install --no-build-isolation -q "git+https://github.com/thu-ml/SageAttention.git" \
+    || warn "SageAttention no compiló; usa attention = 'kitchen int8 (nativo)'"
+}
+
+_fetch() {  # _fetch <url> <dest> <name> [auth]
+  local url="$1" dest="$2" name="$3" auth="${4:-}"
+  if command -v aria2c >/dev/null; then
+    aria2c -c -x16 -s16 -k1M --file-allocation=none --console-log-level=error \
+      --summary-interval=0 --download-result=hide \
+      ${auth:+--header="$auth"} -d "$dest" -o "$name" "$url" && return 0
+  fi
+  wget -nv -c ${auth:+--header="$auth"} -O "$dest/$name" "$url" && return 0
+  rm -f "$dest/$name" "$dest/$name.aria2"; return 1
+}
+
+download() {  # download <url> <dest> <name> [auth] [critico=1]
+  local url="$1" dest="$2" name="$3" auth="${4:-}" critical="${5:-1}"
+  mkdir -p "$dest"
+  if [[ -s "$dest/$name" && ! -f "$dest/$name.aria2" ]]; then
+    log "Ya existe: $name"; return 0
+  fi
+  log "Descargando $name → ${dest#$COMFYUI_DIR/}"
+  _fetch "$url" "$dest" "$name" "$auth" && return 0
+  if [[ -n "$auth" ]]; then
+    warn "Reintentando $name sin token"
+    _fetch "$url" "$dest" "$name" && return 0
+  fi
+  warn "FALLÓ: $name"
+  [[ "$critical" == "1" ]] && echo "$name" >> "$FAIL_FILE"
+  return 1
+}
+
+check_tokens() {
+  if [[ -n "$HF_TOKEN" ]]; then
+    local code
+    code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $HF_TOKEN" https://huggingface.co/api/whoami-v2)
+    if [[ "$code" != "200" ]]; then
+      warn "HF_TOKEN inválido (HTTP $code). Se ignora: los repos usados son públicos."
+      HF_TOKEN=""
+    fi
+  fi
+}
+
+hf_dl() { download "$1" "$2" "$3" "${HF_TOKEN:+Authorization: Bearer $HF_TOKEN}" "${4:-1}"; }
+
+download_models() {
+  local dit te cn
+  case "$DIT_PRECISION" in
+    int8) dit="qwen_image_2.1_int8_convrot.safetensors" ;;    # 7.3 GB (el del workflow)
+    *)    dit="qwen_image_2.1_bf16.safetensors" ;;            # 14.2 GB (máxima calidad)
+  esac
+  case "$TE_VARIANT" in
+    int8) te="qwen3vl_8b_int8_convrot.safetensors" ;;         # 9.4 GB (el del workflow)
+    w4a8) te="qwen3vl_8b_w4a8.safetensors" ;;                 # 6.3 GB
+    *)    te="qwen3vl_8b_bf16.safetensors" ;;                 # 17.5 GB (máxima calidad)
+  esac
+  case "$CONTROLNET" in
+    none) cn="" ;;
+    int8) cn="qwen_image_2.1_fun_controlnet_union_int8_convrot.safetensors" ;; # 3.8 GB
+    *)    cn="qwen_image_2.1_fun_controlnet_union_bf16.safetensors" ;;         # 7.6 GB (máxima calidad)
+  esac
+
+  # Todas en paralelo (cada una ya usa 16 conexiones con aria2)
+  hf_dl "$HF_QWEN/diffusion_models/$dit" "$MODELS_DIR/diffusion_models" "$dit" &
+  hf_dl "$HF_QWEN/text_encoders/$te" "$MODELS_DIR/text_encoders" "$te" &
+  hf_dl "$HF_QWEN/vae/qwen_image_2.1_vae_bf16.safetensors" "$MODELS_DIR/vae" "qwen_image_2.1_vae_bf16.safetensors" &  # 0.7 GB
+  [[ -n "$cn" ]] && hf_dl "$HF_QWEN/model_patches/$cn" "$MODELS_DIR/model_patches" "$cn" &
+  # La turbo LoRA no es crítica: si falla, el nodo funciona en modo normal
+  [[ "$INSTALL_TURBO" == "1" ]] && hf_dl "$HF_QWEN/loras/qwen_image_2.1_turbo_lora_avg_rank_178_bf16.safetensors" \
+    "$MODELS_DIR/loras" "qwen_image_2.1_turbo_lora_avg_rank_178_bf16.safetensors" 0 &
+  wait
+
+  # El One Node elige por defecto la mejor precisión que haya en disco (bf16 > int8 > w4a8)
+  if [[ "$DIT_PRECISION" != "bf16" && -e "$MODELS_DIR/diffusion_models/qwen_image_2.1_bf16.safetensors" ]]; then
+    log "Hay un DiT bf16 de una instalación anterior: el One Node lo usará por defecto. Elige $dit en 'diffusion_model' (o borra el bf16)."
+  fi
+  if [[ "$TE_VARIANT" != "bf16" && -e "$MODELS_DIR/text_encoders/qwen3vl_8b_bf16.safetensors" ]]; then
+    log "Hay un text encoder bf16 de una instalación anterior: el One Node lo usará por defecto. Elige $te en 'text_encoder'."
+  fi
+  if [[ "$CONTROLNET" == "int8" && -e "$MODELS_DIR/model_patches/qwen_image_2.1_fun_controlnet_union_bf16.safetensors" ]]; then
+    log "Hay un ControlNet bf16 de una instalación anterior: el One Node lo usará por defecto. Elige $cn en 'controlnet'."
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+main() {
+  if [[ ! -d "$COMFYUI_DIR" ]]; then
+    warn "No encuentro ComfyUI en $COMFYUI_DIR. ¿Estás usando la plantilla ComfyUI de vast.ai?"; exit 1
+  fi
+  log "Inicio — One Node • Qwen Image 2.1 | dit=$DIT_PRECISION te=$TE_VARIANT controlnet=$CONTROLNET turbo=$INSTALL_TURBO cn_aux=$INSTALL_CN_AUX"
+  check_tokens
+  install_apt
+  update_comfyui
+  install_nodes
+  install_onenode
+  install_sageattention
+  download_models
+  log "Listo. Espacio usado en modelos: $(du -sh "$MODELS_DIR" 2>/dev/null | cut -f1)"
+  log "One Node: si ComfyUI ya estaba abierto, reinícialo y recarga el navegador (Ctrl+F5); busca 'One Node • Qwen' en el lienzo."
+  [[ "$INSTALL_CN_AUX" == "1" ]] && \
+    log "Pose/Depth: la primera vez que uses control = pose o depth, controlnet_aux baja sus modelos (unos cientos de MB)."
+
+  if [[ -s "$FAIL_FILE" ]]; then
+    warn "Descargas críticas fallidas: $(tr '\n' ' ' < "$FAIL_FILE")— el provisioner reintentará (las descargas se reanudan)."
+    rm -f "$FAIL_FILE"
+    exit 1
+  fi
+  rm -f "$FAIL_FILE"
+  log "Provisioning completado sin errores."
+  return 0
+}
+
+main "$@"
