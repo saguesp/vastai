@@ -1,8 +1,9 @@
 #!/bin/bash
 # =============================================================================
 #  vast.ai provisioning — ComfyUI + One Node • MiniMax H3 Image
-#  Instala SOLO lo que necesita el nodo propio "ComfyUI-OneNode-MiniMaxH3Image"
-#  (nodos "One Node • MiniMax H3 Image" y "One Node • MiniMax H3 Edit").
+#  Instala lo que necesitan tus dos nodos propios:
+#    · "ComfyUI-OneNode-MiniMaxH3Image"  (Edit Studio)
+#    · "ComfyUI-OneNode-MiniMaxH3Edit"   (One Node • MiniMax H3 Edit Fiel: pincel, protección, reescalado)
 #
 #  Uso: plantilla oficial "ComfyUI" de vast.ai →  variable de entorno
 #       PROVISIONING_SCRIPT=<URL raw de este archivo>
@@ -11,7 +12,12 @@
 #    ONENODE_REPO      URL git pública del paquete  (p. ej. https://github.com/<usuario>/ComfyUI-OneNode-MiniMaxH3Image)
 #    ONENODE_ZIP_URL   URL directa al .zip del paquete (p. ej. el raw de GitHub de un zip subido a tu repo)
 #
+#  Edit Fiel: se instala SIEMPRE desde el zip de tu repo (cámbialo con ONENODE_EDIT_ZIP_URL; vacío = no instalar)
+#    ONENODE_EDIT_ZIP_URL  por defecto: https://raw.githubusercontent.com/saguesp/vastai/main/ComfyUI-OneNode-MiniMaxH3Edit.zip
+#
 #  Variables opcionales (Edit template → Environment variables):
+#    INSTALL_DEPTH     1 = instala comfyui_controlnet_aux + Depth Anything V2 Large (opción «mapa_profundidad») (por defecto: 1)
+#    INSTALL_UPSCALER  1 = descarga 4x-UltraSharp para el reescalado del Edit Fiel                    (por defecto: 1)
 #    HF_TOKEN          token de Hugging Face (los repos usados son públicos)
 #    CIVITAI_TOKEN     token de Civitai (recomendado para el VAE HDR)
 #    MODEL_VARIANT     safetensors | gguf | both     (por defecto: safetensors)
@@ -22,7 +28,7 @@
 #    DIT_PRECISION     int8 | bf16   modelo de difusión (bf16 = máxima calidad, 40 GB) (por defecto: int8)
 #    TE_VARIANT        nvfp4 | int8  text encoder Qwen3-VL 32B (nvfp4 = 15.7 GB, más rápido en RTX 50xx; int8 = 27.1 GB) (por defecto: nvfp4)
 #
-#  Ya NO se instala: workflow y nodos de AcademiaSD, rgthree, controlnet_aux, Prompt Enhancer (Qwen3.5 9B),
+#  Ya NO se instala: workflow y nodos de AcademiaSD, rgthree, Prompt Enhancer (Qwen3.5 9B),
 #  ALL in ONE MiniMaxH3, H3 Studio ni los modelos fl2va/ref2va. El One Node no los usa.
 # =============================================================================
 set -uo pipefail
@@ -42,12 +48,18 @@ HF_TOKEN=${HF_TOKEN:-}
 CIVITAI_TOKEN=${CIVITAI_TOKEN:-}
 ONENODE_REPO=${ONENODE_REPO:-}
 ONENODE_ZIP_URL=${ONENODE_ZIP_URL:-}
+ONENODE_EDIT_ZIP_URL=${ONENODE_EDIT_ZIP_URL-https://raw.githubusercontent.com/saguesp/vastai/main/ComfyUI-OneNode-MiniMaxH3Edit.zip}
+INSTALL_DEPTH=${INSTALL_DEPTH:-1}
+INSTALL_UPSCALER=${INSTALL_UPSCALER:-1}
 
 HF_H3="https://huggingface.co/Comfy-Org/MiniMax-H3-Image/resolve/main"
 HF_GGUF="https://huggingface.co/Abiray/MiniMax-H3-Image-GGUF/resolve/main"
 HF_TAE="https://huggingface.co/Kijai/MiniMax-H3-TAE/resolve/main/vae_approx"
 CIVITAI_MODEL_ID=3045662
 ONENODE_DIR_NAME="ComfyUI-OneNode-MiniMaxH3Image"
+ONENODE_EDIT_DIR_NAME="ComfyUI-OneNode-MiniMaxH3Edit"
+HF_UPSCALER="https://huggingface.co/Kim2091/UltraSharp/resolve/main/4x-UltraSharp.safetensors"   # CC BY-NC-SA 4.0
+HF_DEPTH="https://huggingface.co/depth-anything/Depth-Anything-V2-Large/resolve/main/depth_anything_v2_vitl.pth"  # CC BY-NC 4.0
 
 # Nodos de terceros que usa el One Node (todos opcionales dentro del nodo: si faltan, los salta con un aviso)
 NODES=(
@@ -56,6 +68,9 @@ NODES=(
 )
 APT_PACKAGES=(aria2)
 PIP_PACKAGES=()
+if [[ "$INSTALL_DEPTH" == "1" ]]; then                    # «mapa_profundidad» del Edit Fiel (Depth Anything V2)
+  NODES+=("https://github.com/Fannovel16/comfyui_controlnet_aux")
+fi
 if [[ "$MODEL_VARIANT" != "safetensors" ]]; then         # el GGUF solo hace falta si vas a usar modelos .gguf
   NODES+=("https://github.com/city96/ComfyUI-GGUF")
   PIP_PACKAGES+=(gguf)
@@ -142,6 +157,30 @@ install_onenode() {
   return 0
 }
 
+# One Node • MiniMax H3 Edit Fiel: siempre desde zip (por defecto, el de tu repo)
+install_onenode_edit() {
+  local dir="${COMFYUI_DIR}/custom_nodes/${ONENODE_EDIT_DIR_NAME}"
+  if [[ -z "$ONENODE_EDIT_ZIP_URL" ]]; then
+    log "ONENODE_EDIT_ZIP_URL vacío: no se instala el Edit Fiel"; return 0
+  fi
+  log "Instalando One Node • MiniMax H3 Edit Fiel desde zip"
+  local tmp src n; tmp=$(mktemp -d)
+  if ! wget -q -O "$tmp/node.zip" "$ONENODE_EDIT_ZIP_URL" || [[ ! -s "$tmp/node.zip" ]]; then
+    warn "no pude bajar el Edit Fiel ($ONENODE_EDIT_ZIP_URL). ¿Has subido ComfyUI-OneNode-MiniMaxH3Edit.zip a tu repo?"
+    rm -rf "$tmp"; return 0
+  fi
+  python3 -m zipfile -e "$tmp/node.zip" "$tmp/x" 2>/dev/null || { warn "el zip del Edit Fiel no se puede abrir"; rm -rf "$tmp"; return 0; }
+  src="$tmp/x"; n=$(find "$src" -mindepth 1 -maxdepth 1 | wc -l)
+  if [[ "$n" -eq 1 && -d "$(find "$src" -mindepth 1 -maxdepth 1)" ]]; then
+    src="$(find "$src" -mindepth 1 -maxdepth 1)"
+  fi
+  if [[ ! -f "$src/__init__.py" ]]; then
+    warn "el zip del Edit Fiel no parece un nodo de ComfyUI (falta __init__.py)"; rm -rf "$tmp"; return 0
+  fi
+  rm -rf "$dir" && mv "$src" "$dir" && rm -rf "$tmp"
+  return 0
+}
+
 install_sageattention() {
   [[ "$INSTALL_SAGEATTN" == "1" ]] || return 0
   log "Compilando SageAttention 2 (opción 'sage' del One Node, viene desactivada)"
@@ -216,59 +255,5 @@ download_models() {
     "$MODELS_DIR/vae" "minimax_h3_image_vae_fp16.safetensors" &                                # 1.17 GB (VAE estándar, respaldo del HDR)
   hf_dl "$HF_TAE/taeh3.safetensors" "$MODELS_DIR/vae_approx" "taeh3.safetensors" &       # ~10 MB (vista previa; es el único TAE que pide el nodo)
   download_hdr_vae &
-  wait
-
-  # El One Node elige solo el modelo si es el único; con varios en disco prefiere int8. Solo se avisa si hay un int8 de sobra.
-  if [[ "$TE_VARIANT" == "nvfp4" && -e "$MODELS_DIR/text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors" ]] || \
-     [[ "$DIT_PRECISION" == "bf16" && -e "$MODELS_DIR/diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors" ]]; then
-    log "Hay modelos int8 de una instalación anterior en disco: el One Node los usará por defecto. Elige ${dit%%.*} / ${te%%.*} en su selector (o borra los int8 para ahorrar espacio)."
-  fi
-  return 0
-}
-
-download_hdr_vae() {
-  local name="minimax_h3_image_HDR_vae_fp16.safetensors" vid="${CIVITAI_VERSION_ID:-}"
-  if [[ -z "$vid" ]]; then
-    vid=$(curl -fsSL ${CIVITAI_TOKEN:+-H "Authorization: Bearer $CIVITAI_TOKEN"} \
-      "https://civitai.com/api/v1/models/${CIVITAI_MODEL_ID}" \
-      | python3 -c 'import sys,json; print(json.load(sys.stdin)["modelVersions"][0]["id"])' 2>/dev/null)
-  fi
-  if [[ -z "$vid" ]]; then
-    warn "No pude consultar Civitai: sin VAE HDR. El One Node usará el VAE estándar (minimax_h3_image_vae_fp16)."
-    return 0
-  fi
-  local url="https://civitai.com/api/download/models/${vid}?type=Model&format=SafeTensor"
-  [[ -n "$CIVITAI_TOKEN" ]] && url="${url}&token=${CIVITAI_TOKEN}"
-  download "$url" "$MODELS_DIR/vae" "$name" "" 0 \
-    || warn "Fallo al bajar el VAE HDR (¿falta CIVITAI_TOKEN?). El One Node usará el VAE estándar."
-}
-
-# ---------------------------------------------------------------------------
-main() {
-  if [[ ! -d "$COMFYUI_DIR" ]]; then
-    warn "No encuentro ComfyUI en $COMFYUI_DIR. ¿Estás usando la plantilla ComfyUI de vast.ai?"; exit 1
-  fi
-  log "Inicio — One Node • MiniMax H3 | variante=$MODEL_VARIANT dit=$DIT_PRECISION te=$TE_VARIANT"
-  check_tokens
-  install_apt
-  update_comfyui
-  install_nodes
-  install_onenode
-  install_sageattention
-  download_models
-  log "Listo. Espacio usado en modelos: $(du -sh "$MODELS_DIR" 2>/dev/null | cut -f1)"
-  log "One Node: si ComfyUI ya estaba abierto, reinícialo y recarga el navegador (Ctrl+F5); busca 'One Node' en el lienzo."
-  [[ "$MODEL_VARIANT" == "both" ]] && \
-    log "Hay safetensors y GGUF: el One Node usa los safetensors por defecto; elige el GGUF en su selector si lo prefieres."
-
-  if [[ -s "$FAIL_FILE" ]]; then
-    warn "Descargas críticas fallidas: $(tr '\n' ' ' < "$FAIL_FILE")— el provisioner reintentará (las descargas se reanudan)."
-    rm -f "$FAIL_FILE"
-    exit 1
-  fi
-  rm -f "$FAIL_FILE"
-  log "Provisioning completado sin errores."
-  return 0
-}
-
-main "$@"
+  if [[ "$INSTALL_UPSCALER" == "1" ]]; then                                                  # ~67 MB (reescalado del Edit Fiel)
+    download "$HF_UPSCALER"
